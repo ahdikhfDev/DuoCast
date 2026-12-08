@@ -46,7 +46,9 @@ pub fn program_canvas(
     scene: &mut Scene,
     state: &mut CanvasState,
     time: f64,
+    fps: f32,
     capture: Option<(&egui::TextureHandle, Size)>,
+    program_texture: Option<egui::TextureId>,
 ) -> CanvasOutcome {
     let avail = ui.available_size();
     let max_w = avail.x.max(320.0);
@@ -67,38 +69,50 @@ pub fn program_canvas(
         let canvas_rect = rect;
         let scale = canvas_rect.width() / scene.canvas.width.max(1) as f32;
 
-        // Source items, in z-order.
+        if let Some(texture_id) = program_texture {
+            p.image(
+                texture_id,
+                canvas_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+
+        // Source items, in z-order. When the wgpu program texture is available
+        // the sources are already composited; only editor overlays remain here.
         for (index, item) in scene.items.iter().enumerate() {
             let item_rect = map_rect(canvas_rect, scene.canvas, item.rect());
-            let source_size = if item.source_id == HOST_SOURCE_ID {
-                capture
-                    .map(|(_, size)| size)
-                    .unwrap_or(Size::new(16.0, 9.0))
-            } else {
-                Size::new(16.0, 9.0)
-            };
-            let fit = fit_rect(source_size, item.rect(), item.fit, item.crop);
-            let fitted = map_rect(canvas_rect, scene.canvas, fit.rect);
-            let clipped = fitted.intersect(item_rect).intersect(canvas_rect);
-            if clipped.width() <= 1.0 || clipped.height() <= 1.0 {
-                continue;
-            }
-            let painter = p.with_clip_rect(clipped);
-            if item.source_id == HOST_SOURCE_ID {
-                if let Some((texture, _)) = capture {
-                    painter.image(
-                        texture.id(),
-                        clipped,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+            if program_texture.is_none() {
+                let source_size = if item.source_id == HOST_SOURCE_ID {
+                    capture
+                        .map(|(_, size)| size)
+                        .unwrap_or(Size::new(16.0, 9.0))
                 } else {
-                    paint_test_pattern(&painter, clipped, time, true);
+                    Size::new(16.0, 9.0)
+                };
+                let fit = fit_rect(source_size, item.rect(), item.fit, item.crop);
+                let fitted = map_rect(canvas_rect, scene.canvas, fit.rect);
+                let clipped = fitted.intersect(item_rect).intersect(canvas_rect);
+                if clipped.width() <= 1.0 || clipped.height() <= 1.0 {
+                    continue;
                 }
-            } else if item.source_id == AGENT_SOURCE_ID {
-                paint_agent_placeholder(&painter, clipped);
-            } else {
-                painter.rect_filled(clipped, 0, theme::PANEL_2);
+                let painter = p.with_clip_rect(clipped);
+                if item.source_id == HOST_SOURCE_ID {
+                    if let Some((texture, _)) = capture {
+                        painter.image(
+                            texture.id(),
+                            clipped,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        paint_test_pattern(&painter, clipped, time, true);
+                    }
+                } else if item.source_id == AGENT_SOURCE_ID {
+                    paint_agent_placeholder(&painter, clipped);
+                } else {
+                    painter.rect_filled(clipped, 0, theme::PANEL_2);
+                }
             }
 
             if state.selected == Some(index) {
@@ -172,8 +186,10 @@ pub fn program_canvas(
             canvas_rect.left_bottom() + Vec2::new(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
             format!(
-                "{}×{} · {:.0} fps · fit",
-                scene.canvas.width, scene.canvas.height, 60
+                "{}×{} · {:.0} fps preview · fit",
+                scene.canvas.width,
+                scene.canvas.height,
+                fps.clamp(0.0, 240.0)
             ),
             FontId::new(9.5, FontFamily::Monospace),
             Color32::from_white_alpha(90),

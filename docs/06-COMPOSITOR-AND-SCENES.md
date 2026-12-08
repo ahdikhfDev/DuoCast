@@ -64,6 +64,15 @@ Scene {
 - Preview dan encode memakai frame yang sama; jangan komposisi dua kali.
 - Jika encoder membutuhkan format berbeda, konversi di GPU shader.
 
+### Status implementasi Phase 3
+
+- `crates/compositor` menjalankan satu render pass ke `program_texture` 1920×1080; source host/agent adalah tekstur terpisah dengan bind group masing-masing.
+- Preview memakai `egui_wgpu::Renderer::register_native_texture`, bukan paint callback, dan tidak melakukan komposisi kedua atau readback tambahan.
+- Capture Windows masih melewati CPU: WGC → D3D11 staging → RGBA 960×540 → `queue.write_texture`. Impor shared `ID3D11Texture2D` ke wgpu adalah follow-up.
+- Format program saat ini `Rgba8Unorm` (bukan `Rgba8UnormSrgb`) agar byte sRGB dari capture lewat tanpa konversi gamma ganda di preview. Evaluasi ulang saat encoder/NV12 masuk.
+- Cover di-clip dengan scissor per item; contain dan gap preset dibiarkan hitam. Ketiganya diverifikasi lewat readback GPU di `crates/compositor`.
+- Frame pacing masih mengikuti repaint egui (16 ms); scheduler komposisi/encoder tetap tugas Phase 6.
+
 ## Scaling and sharpness
 
 - Filter default linear; untuk teks 1080p→1080p tanpa scaling.

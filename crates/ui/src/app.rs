@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 use duocast_capture::{AudioLevels, CaptureEngine, CaptureStatus, MonitorInfo};
+use duocast_compositor::Compositor;
 use duocast_core::config::Config;
 use duocast_core::error::UiError;
 use duocast_core::ids::{format_pair_code, new_pair_code, normalize_pair_code};
@@ -119,6 +120,10 @@ pub struct DuoCastApp {
     pub monitors: Vec<MonitorInfo>,
     pub selected_monitor: usize,
     pub capture_stalled: bool,
+    pub gpu: Option<eframe::egui_wgpu::RenderState>,
+    pub compositor: Option<Compositor>,
+    pub program_texture_id: Option<egui::TextureId>,
+    pub last_test_pattern_upload: Instant,
     pub agent: AgentState,
     pub toast: Option<Toast>,
     pub banner: Option<UiError>,
@@ -179,6 +184,10 @@ impl DuoCastApp {
             monitors: CaptureEngine::list_monitors(),
             selected_monitor: 0,
             capture_stalled: false,
+            gpu: cc.wgpu_render_state.clone(),
+            compositor: None,
+            program_texture_id: None,
+            last_test_pattern_upload: Instant::now(),
             agent: AgentState::new(bootstrap.agent_code),
             toast: None,
             banner: config_warning
@@ -205,6 +214,7 @@ impl DuoCastApp {
         app.reload_scene();
         app.reload_destinations();
         app.refresh_scene_summaries();
+        app.init_compositor();
         app.ui_scale_applied = app.config.general.ui_scale;
         cc.egui_ctx.set_zoom_factor(app.ui_scale_applied);
         if bootstrap.open_settings {
@@ -308,6 +318,79 @@ impl DuoCastApp {
     pub fn open_diagnostics(&mut self) {
         self.diagnostics = DiagnosticsState::collect(&self.paths, self.db.as_ref(), &self.config);
         self.show_diagnostics = true;
+    }
+
+    fn init_compositor(&mut self) {
+        let Some(gpu) = self.gpu.clone() else {
+            tracing::warn!("wgpu render state unavailable; using vector preview");
+            return;
+        };
+        match Compositor::new(&gpu.device, &gpu.queue, self.scene.canvas) {
+            Ok(mut compositor) => {
+                compositor.render(&self.scene);
+                self.compositor = Some(compositor);
+                self.register_program_texture();
+                tracing::info!(
+                    canvas = ?self.scene.canvas,
+                    "wgpu compositor ready"
+                );
+            }
+            Err(error) => {
+                tracing::error!(%error, "wgpu compositor unavailable");
+                self.set_error(UiError::new(
+                    duocast_core::ErrorCode::GpuDeviceLost,
+                    format!("Compositor GPU gagal dibuat: {error}"),
+                ));
+            }
+        }
+    }
+
+    fn register_program_texture(&mut self) {
+        let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_ref()) else {
+            return;
+        };
+        if let Some(old) = self.program_texture_id.take() {
+            gpu.renderer.write().free_texture(&old);
+        }
+        let id = gpu.renderer.write().register_native_texture(
+            &gpu.device,
+            compositor.program_view(),
+            eframe::wgpu::FilterMode::Linear,
+        );
+        self.program_texture_id = Some(id);
+    }
+
+    fn update_compositor(&mut self) {
+        let configured = duocast_core::layout::CanvasSize::new(
+            self.config.canvas.width,
+            self.config.canvas.height,
+        );
+        if self.scene.canvas != configured {
+            self.scene.set_canvas(configured);
+            self.mark_scene_dirty();
+        }
+        let canvas = self.scene.canvas;
+        let needs_resize = self
+            .compositor
+            .as_ref()
+            .is_some_and(|compositor| compositor.canvas() != canvas);
+        if needs_resize {
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.set_canvas(canvas);
+            }
+            self.register_program_texture();
+        }
+
+        let capture_active = self.capture_active();
+        let Some(compositor) = self.compositor.as_mut() else {
+            return;
+        };
+        if !capture_active && self.last_test_pattern_upload.elapsed() >= Duration::from_millis(100)
+        {
+            compositor.update_test_pattern(Duration::from_secs_f64(self.now));
+            self.last_test_pattern_upload = Instant::now();
+        }
+        compositor.render(&self.scene);
     }
 
     pub fn capture_active(&self) -> bool {
@@ -417,6 +500,9 @@ impl DuoCastApp {
             }
         }
         self.capture_frame_size = Some((frame.width, frame.height));
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.update_host_frame(frame.width, frame.height, &frame.rgba);
+        }
         self.last_capture_sequence = frame.sequence;
     }
 
@@ -438,7 +524,7 @@ impl DuoCastApp {
         self.now = ctx.input(|i| i.time);
     }
 
-    fn ui_fps(&self) -> f32 {
+    pub fn ui_fps(&self) -> f32 {
         (1.0 / self.smoothed_dt).clamp(0.0, 240.0)
     }
 
@@ -573,7 +659,12 @@ impl DuoCastApp {
                             ))
                             .color(theme::TEXT),
                     );
-                    theme::chip(ui, "FASE 1 · PREVIEW", theme::ACCENT, theme::ACCENT_SOFT);
+                    theme::chip(
+                        ui,
+                        "PREVIEW GPU · FASE 3",
+                        theme::ACCENT,
+                        theme::ACCENT_SOFT,
+                    );
                     ui.add_space(18.0);
 
                     if widgets::mode_switch(ui, &mut self.mode) {
@@ -763,6 +854,7 @@ impl eframe::App for DuoCastApp {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
         self.sync_capture(&ctx);
+        self.update_compositor();
         self.handle_shortcuts(&ctx);
         self.top_bar(ui);
         self.status_bar(ui);

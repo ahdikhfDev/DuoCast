@@ -30,7 +30,7 @@ pub fn role_select(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                     .font(FontId::new(22.0, FontFamily::Name(theme::FAMILY_BOLD.into())))
                     .color(theme::TEXT),
             );
-            theme::chip(ui, "PREVIEW FASE 1", theme::ACCENT, theme::ACCENT_SOFT);
+            theme::chip(ui, "PREVIEW GPU · FASE 3", theme::ACCENT, theme::ACCENT_SOFT);
         });
         ui.add_space(22.0);
         ui.label(
@@ -718,7 +718,16 @@ pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
             )
         })
     });
-    let outcome = preview::program_canvas(ui, &mut app.scene, &mut app.canvas, app.now, capture);
+    let ui_fps = app.ui_fps();
+    let outcome = preview::program_canvas(
+        ui,
+        &mut app.scene,
+        &mut app.canvas,
+        app.now,
+        ui_fps,
+        capture,
+        app.program_texture_id,
+    );
     if outcome.commit {
         app.mark_scene_dirty();
     }

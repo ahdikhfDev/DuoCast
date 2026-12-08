@@ -1210,6 +1210,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "duocast-compositor"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "duocast-core",
+ "pollster",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
 name = "duocast-core"
 version = "0.1.0"
 dependencies = [
@@ -1270,6 +1281,7 @@ name = "duocast-ui"
 version = "0.1.0"
 dependencies = [
  "duocast-capture",
+ "duocast-compositor",
  "duocast-core",
  "duocast-protocol",
  "duocast-storage",

@@ -1,8 +1,8 @@
 # DuoCast — Implementation Status
 
-**Baseline:** Phase 0–2 (2026-12-09)
+**Baseline:** Phase 0–3 (2026-12-09)
 **Build verified:** Windows 11 x86_64, Rust 1.100.1, GNU/MinGW local toolchain
-**Scope:** Windows screen/audio capture, live preview and live meters. Transport, codecs and RTMP output are still future phases.
+**Scope:** Windows screen/audio capture, GPU-composited program canvas, live preview and live meters. Transport, codecs and RTMP output are still future phases.
 
 This report follows `16-IMPLEMENTATION-ROADMAP.md` and the Definition of Done in `17-ACCEPTANCE-CRITERIA.md`. It is deliberately conservative: a capability is listed as done only when there is a reproducible command or a captured window.
 
@@ -35,7 +35,7 @@ This report follows `16-IMPLEMENTATION-ROADMAP.md` and the Definition of Done in
 | Logging with rolling file and redaction helpers | Done | `tracing-appender` daily JSON file; `core/redact.rs` tests |
 | Single instance per mode | Done | `fs2` lock; `--dev-instance` for Host+Agent on one machine |
 | Headless checks for CI | Done | `cargo run -p duocast -- --no-ui`; all checks `ok: true` |
-| Scene/layout foundation | Done (UI preview only) | five presets, contain/cover/crop maths, drag/resize/snap; no wgpu compositor yet |
+| Scene/layout foundation | Done | five presets, contain/cover/crop maths, drag/resize/snap; rendered by the Phase 3 wgpu compositor |
 
 ## Phase 2 — Windows capture + local preview
 
@@ -75,27 +75,62 @@ Observed report (Windows 11, 1920×1080 display):
 
 The saved frame is [capture-frame.png](screenshots/capture-frame.png). The UI screenshot with live capture and moving meters is [host-live.png](screenshots/host-live.png).
 
+## Phase 3 — GPU compositor and program texture
+
+| DoD item | Status | Evidence |
+|---|---|---|
+| wgpu compositor crate | **Done** | `crates/compositor`; one render pass into a 1920×1080 `Rgba8Unorm` program texture |
+| Source composition | **Done** | textured quads in z-order with contain/cover, crop UVs, rotation 0/90/180/270, opacity and per-item scissor |
+| Program texture reused by preview | **Done** | `egui_wgpu::Renderer::register_native_texture`; the preview samples the same texture the encoder will read |
+| GPU compositing for preview | **Done** | no CPU compositing and no extra readback; only the 960×540 source frame is uploaded CPU→GPU |
+| Test-pattern source | **Done** | deterministic `TestPattern` uploaded at 10 Hz while capture is off; animation stops when capture is live |
+| Canvas follows settings | **Done** | program texture recreated and re-registered when the canvas changes (1920×1080 / 1280×720) |
+| GPU readback tests | **Done** | 3 tests on Intel UHD 770 / Vulkan: side-by-side host + agent, 4 px preset gap, contain letterbox, cover clipping, 90° rotation |
+| Shared-texture zero-copy capture | Not done | WGC → D3D11 staging → CPU BGRA→RGBA at 960×540 → `queue.write_texture` |
+| Full-resolution capture | Not done | capture source is 960×540 while the program texture is 1920×1080 |
+| Real dynamic-content benchmark | Not done | no 60 fps claim; the screenshot run showed 105 UI fps, not capture fps |
+
+GPU tests skip with a log line when no wgpu adapter exists, so a headless CI run cannot fake a pass.
+
+### Compositor evidence
+
+```bash
+cargo test -p duocast-compositor -- --nocapture
+```
+
+```text
+compositor GPU test adapter: Intel(R) UHD Graphics 770 (Vulkan, IntegratedGpu)
+test tests::gpu_composites_host_and_agent_side_by_side ... ok
+test tests::gpu_cover_is_clipped_to_item_rect ... ok
+test tests::gpu_rotates_about_item_center ... ok
+test result: ok. 6 passed; 0 failed
+```
+
+The live canvas in [host-live.png](screenshots/host-live.png) is now the composited program texture; `HOST · LIVE CAPTURE` and `LAPTOP · OFFLINE` are editor overlays drawn by egui and never enter the program texture.
+
 ### Verification commands
 
 ```bash
 cargo +stable-x86_64-pc-windows-gnu fmt --all -- --check
 cargo +stable-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings
 cargo +stable-x86_64-pc-windows-gnu test --workspace
+cargo +stable-x86_64-pc-windows-gnu test -p duocast-compositor -- --nocapture
 cargo +stable-x86_64-pc-windows-gnu run -p duocast -- --no-ui --data-dir ./tmp/duocast-check
 cargo +stable-x86_64-pc-windows-gnu run -p duocast -- --capture-test
 ```
 
 On this machine the GNU toolchain override is required because `rust-toolchain.toml` resolves `stable` to the host MSVC toolchain and Visual Studio Build Tools are absent. CI uses MSVC.
 
-### Test result at baseline
+### Test result at Phase 3
 
 ```text
-duocast          3 passed
-duocast-capture  4 passed
-duocast-core    56 passed
-duocast-protocol 30 passed
-duocast-storage 11 passed
-total           104 passed, 0 failed
+duocast             3 passed
+duocast-capture     4 passed
+duocast-compositor  6 passed (3 of them read pixels back from a real GPU)
+duocast-core       56 passed
+duocast-protocol   30 passed
+duocast-storage    11 passed
+total             110 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -114,8 +149,8 @@ total           104 passed, 0 failed
 | Area | State | Owner phase |
 |---|---|---|
 | macOS ScreenCaptureKit / Linux PipeWire/X11 | Not started | Phase 8 |
-| wgpu render graph / program texture | Not started (egui vector preview + captured texture) | Phase 3 |
-| Full-resolution GPU capture path | Not started; preview uses staging readback at 960×540 | Phase 3 |
+| Shared-texture zero-copy capture | WGC frames still cross a CPU staging texture at 960×540 before the GPU upload | Phase 3 follow-up |
+| Full-resolution capture path | Capture source is 960×540; the program canvas is 1920×1080 | Phase 3 follow-up |
 | QUIC server/client, mDNS, pairing approval | Not started | Phase 4 |
 | Opus transport, jitter buffer, clock sync, mixer DSP | Capture levels only; no encoded media or mix | Phase 5 |
 | H.264/AAC encode, RTMP fan-out, recording | UI scaffolding only | Phase 6 |
@@ -127,18 +162,19 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 ## Risks / decisions to revisit
 
 1. **Frame rate** — WGC is update-driven. A static desktop produced ~18 frames/s; a synthetic full-screen animation with a 16 ms throttle produced ~40 frames/s. Staging copy takes 2–4 ms. Do not claim 1080p60 capture until a real game/video benchmark is recorded.
-2. **Staging readback** — the preview is downscaled to 960×540 and copied through a staging texture. Phase 3 must share the program texture with wgpu/encoder to avoid CPU readback.
-3. **DPI awareness** — the CLI now sets per-monitor DPI awareness before enumerating monitors; the eframe process is already aware. Verify mixed-DPI multi-monitor behavior later.
-4. **Permission revocation** — a stalled stream is surfaced, but forcing Windows capture permission revocation and monitor hotplug needs a manual test.
-5. **Audio format** — the meter parser handles 16/24-bit PCM and 32-bit float mix formats. WASAPI mix format is normally float; unusual devices still need testing.
-6. **MSVC vs GNU** — local builds use MinGW because no Visual Studio C++ tools are installed. CI must prove the MSVC build before calling the build portable.
-7. **FFmpeg licensing** — no FFmpeg is linked yet. The planned LGPL-only build, hardware encoders and OpenH264 fallback still need legal and distribution review (docs `01`, `15`).
-8. **Keychain runtime** — wrapper validation is covered; Windows Credential Manager was not exercised with a real stream key in automated tests.
+2. **One CPU hop remains** — compositing is GPU-only now, but each WGC frame is still copied to a CPU staging texture (BGRA→RGBA, 960×540) and uploaded again. Importing the shared `ID3D11Texture2D` into wgpu and capturing at native resolution is the next performance task.
+3. **Program texture format** — the compositor uses `Rgba8Unorm`, not `Rgba8UnormSrgb`, so captured sRGB bytes pass through without a double gamma conversion in the egui preview. Revisit when the encoder/NV12 path defines its transfer function.
+4. **DPI awareness** — the CLI now sets per-monitor DPI awareness before enumerating monitors; the eframe process is already aware. Verify mixed-DPI multi-monitor behavior later.
+5. **Permission revocation** — a stalled stream is surfaced, but forcing Windows capture permission revocation and monitor hotplug needs a manual test.
+6. **Audio format** — the meter parser handles 16/24-bit PCM and 32-bit float mix formats. WASAPI mix format is normally float; unusual devices still need testing.
+7. **MSVC vs GNU** — local builds use MinGW because no Visual Studio C++ tools are installed. CI must prove the MSVC build before calling the build portable.
+8. **FFmpeg licensing** — no FFmpeg is linked yet. The planned LGPL-only build, hardware encoders and OpenH264 fallback still need legal and distribution review (docs `01`, `15`).
+9. **GPU test skip** — compositor tests skip when no adapter is present. A passing CI run without a GPU driver proves compilation, not pixels; the pixel proof above is from the local Intel UHD 770.
 
-## Next phase — Phase 3 (suggested)
+## Next phase — Phase 4 (transport), after two Phase 3 follow-ups
 
-1. Replace staging readback with a wgpu program texture; composite captured textures on the GPU.
-2. Program canvas at 1920×1080/60 fps, preview zero-copy where possible.
-3. Add dynamic-content capture benchmark (game/video) to prove frame rate and GPU budget.
+1. Import the WGC `ID3D11Texture2D` into wgpu (zero-copy) and capture at native resolution; keep the RGBA staging path as a fallback.
+2. Add a dynamic-content capture benchmark (game/video) to prove frame rate and GPU budget.
+3. Start Phase 4: QUIC server/client, mDNS discovery, pairing approval and relay health.
 4. Add monitor hotplug/source-lost recovery while the output stays alive.
 5. Keep the test-pattern and WASAPI paths for deterministic CI.
