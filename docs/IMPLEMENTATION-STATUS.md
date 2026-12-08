@@ -16,6 +16,7 @@ This report follows `16-IMPLEMENTATION-ROADMAP.md` and the Definition of Done in
 | CI skeleton | Done (not yet executed on GitHub) | `.github/workflows/ci.yml` |
 | Baseline tag | Done | annotated tag `baseline` on the docs import commit |
 | `cargo check --workspace` | Done | clean check; warnings fixed |
+| `cargo build --release --workspace` | Done | optimized workspace build succeeded on Windows/GNU |
 | MSVC toolchain build | Not verified here | This machine has no Visual Studio C++ tools; CI targets `x86_64-pc-windows-msvc` |
 
 ## Phase 1 — Foundation and protocol
