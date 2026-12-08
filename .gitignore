@@ -1,0 +1,22 @@
+# Rust
+/target
+**/*.rs.bk
+*.pdb
+
+# Local data / secrets
+*.db
+*.db-shm
+*.db-wal
+*.log
+logs/
+recordings/
+crash/
+.env
+.env.*
+
+# Tooling
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp

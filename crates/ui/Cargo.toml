@@ -1,0 +1,19 @@
+[package]
+name = "duocast-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "egui desktop shell, theme and studio screens for DuoCast."
+
+[dependencies]
+duocast-core.workspace = true
+duocast-protocol.workspace = true
+duocast-storage.workspace = true
+eframe.workspace = true
+egui.workspace = true
+tracing.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+tempfile.workspace = true

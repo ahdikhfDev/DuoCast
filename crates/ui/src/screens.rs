@@ -1,0 +1,860 @@
+//! Full-screen role picker, Host studio and Agent share screens.
+
+use egui::{
+    Align, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Stroke, StrokeKind, Vec2,
+};
+
+use duocast_core::layout::LayoutPreset;
+use duocast_core::redact::redact_url;
+use duocast_core::scene::HOST_SOURCE_ID;
+use duocast_core::state::AppMode;
+use duocast_core::stats::{format_kbps, total_upload_kbps};
+use duocast_storage::Destination;
+
+use crate::app::{DuoCastApp, Screen, ToastKind};
+use crate::preview;
+use crate::theme;
+use crate::widgets::{self, SourceIcon};
+
+pub fn role_select(app: &mut DuoCastApp, ui: &mut egui::Ui) {
+    let width = ui.available_width();
+    ui.add_space((ui.available_height() * 0.06).clamp(12.0, 52.0));
+    ui.vertical_centered(|ui| {
+        ui.horizontal(|ui| {
+            let total = 300.0;
+            ui.add_space(((width - total) / 2.0).max(0.0));
+            widgets::logo(ui, 34.0);
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("DuoCast")
+                    .font(FontId::new(22.0, FontFamily::Name(theme::FAMILY_BOLD.into())))
+                    .color(theme::TEXT),
+            );
+            theme::chip(ui, "PREVIEW FASE 1", theme::ACCENT, theme::ACCENT_SOFT);
+        });
+        ui.add_space(22.0);
+        ui.label(
+            egui::RichText::new("Dua layar. Satu studio.")
+                .font(FontId::new(38.0, FontFamily::Name(theme::FAMILY_BOLD.into())))
+                .color(theme::TEXT),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "Tangkap layar PC dan laptop, atur dalam satu kanvas, campur audio, lalu siarkan ke beberapa tujuan.",
+            )
+            .font(FontId::new(14.0, FontFamily::Proportional))
+            .color(theme::MUTED),
+        );
+        ui.add_space(28.0);
+
+        let card_w = ((width - 24.0) / 2.0).clamp(300.0, 420.0);
+        let mut choose: Option<AppMode> = None;
+        ui.horizontal(|ui| {
+            ui.add_space(((width - card_w * 2.0 - 16.0) / 2.0).max(0.0));
+            if role_card(ui, AppMode::Host, card_w, 246.0) {
+                choose = Some(AppMode::Host);
+            }
+            ui.add_space(16.0);
+            if role_card(ui, AppMode::Agent, card_w, 246.0) {
+                choose = Some(AppMode::Agent);
+            }
+        });
+        if let Some(mode) = choose {
+            app.mode = mode;
+            app.screen = match mode {
+                AppMode::Host => Screen::Host,
+                AppMode::Agent => Screen::Agent,
+            };
+            if mode == AppMode::Agent && !app.agent.code_is_valid() {
+                app.agent.code = crate::app::default_agent_code();
+            }
+        }
+
+        ui.add_space(26.0);
+        ui.horizontal(|ui| {
+            let total = 430.0;
+            ui.add_space(((width - total) / 2.0).max(0.0));
+            theme::chip(ui, "TANPA AKUN", theme::MUTED, theme::PANEL_2);
+            ui.add_space(6.0);
+            theme::chip(ui, "OFFLINE-FIRST", theme::MUTED, theme::PANEL_2);
+            ui.add_space(6.0);
+            theme::chip(ui, "ENKRIPSI E2E", theme::SUCCESS, Color32::from_rgb(0x12, 0x2A, 0x1F));
+        });
+        ui.add_space(10.0);
+        ui.label(theme::muted(format!(
+            "v{} · Windows · UI Indonesia · dokumen di docs/",
+            env!("CARGO_PKG_VERSION")
+        )));
+    });
+}
+
+fn role_card(ui: &mut egui::Ui, mode: AppMode, width: f32, height: f32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
+    let hovered = response.hovered();
+    let p = ui.painter();
+    p.rect(
+        rect,
+        CornerRadius::same(theme::RADIUS_LG),
+        if hovered {
+            theme::PANEL_2
+        } else {
+            theme::PANEL
+        },
+        Stroke::new(1.0, if hovered { theme::ACCENT } else { theme::LINE }),
+        StrokeKind::Inside,
+    );
+
+    let illo = Rect::from_min_size(
+        rect.min + Vec2::new(14.0, 14.0),
+        Vec2::new(width - 28.0, 92.0),
+    );
+    p.rect_filled(illo, CornerRadius::same(8), theme::BG);
+    match mode {
+        AppMode::Host => {
+            let gap = 6.0;
+            let pane_w = (illo.width() - gap - 20.0) / 2.0;
+            let left = Rect::from_min_size(
+                Pos2::new(illo.left() + 10.0, illo.top() + 12.0),
+                Vec2::new(pane_w, illo.height() - 24.0),
+            );
+            let right = Rect::from_min_size(
+                Pos2::new(left.right() + gap, illo.top() + 12.0),
+                Vec2::new(pane_w, illo.height() - 24.0),
+            );
+            preview::paint_test_pattern(p, left, 1.6, false);
+            preview::paint_agent_placeholder(p, right);
+            p.circle_filled(illo.right_top() + Vec2::new(-12.0, 12.0), 4.0, theme::LIVE);
+        }
+        AppMode::Agent => {
+            let laptop = Rect::from_center_size(
+                illo.center(),
+                Vec2::new(illo.width() * 0.42, illo.height() * 0.58),
+            );
+            p.rect_filled(
+                laptop,
+                CornerRadius::same(4),
+                Color32::from_rgb(0x0E, 0x12, 0x1B),
+            );
+            p.rect_stroke(
+                laptop,
+                CornerRadius::same(4),
+                Stroke::new(1.5, theme::LIVE),
+                StrokeKind::Inside,
+            );
+            preview::paint_test_pattern(p, laptop.shrink(4.0), 2.2, false);
+            let base = Rect::from_min_size(
+                laptop.left_bottom() + Vec2::new(-10.0, 5.0),
+                Vec2::new(laptop.width() + 20.0, 4.0),
+            );
+            p.rect_filled(base, CornerRadius::same(2), theme::MUTED);
+            p.circle_filled(laptop.right_top() + Vec2::new(-9.0, 9.0), 3.5, theme::LIVE);
+            // Arrow towards the host.
+            let arrow_y = illo.center().y;
+            p.line_segment(
+                [
+                    Pos2::new(laptop.right() + 18.0, arrow_y),
+                    Pos2::new(illo.right() - 20.0, arrow_y),
+                ],
+                Stroke::new(1.5, theme::ACCENT),
+            );
+            p.line_segment(
+                [
+                    Pos2::new(illo.right() - 26.0, arrow_y - 5.0),
+                    Pos2::new(illo.right() - 20.0, arrow_y),
+                ],
+                Stroke::new(1.5, theme::ACCENT),
+            );
+            p.line_segment(
+                [
+                    Pos2::new(illo.right() - 26.0, arrow_y + 5.0),
+                    Pos2::new(illo.right() - 20.0, arrow_y),
+                ],
+                Stroke::new(1.5, theme::ACCENT),
+            );
+        }
+    }
+
+    p.text(
+        rect.min + Vec2::new(18.0, 120.0),
+        egui::Align2::LEFT_TOP,
+        mode.description(),
+        FontId::new(18.0, FontFamily::Name(theme::FAMILY_SEMIBOLD.into())),
+        theme::TEXT,
+    );
+
+    let bullets = match mode {
+        AppMode::Host => [
+            "Capture layar + audio PC",
+            "Compose dua sumber",
+            "Stream ke 3 tujuan RTMP",
+        ],
+        AppMode::Agent => [
+            "Pilih monitor atau jendela",
+            "Kirim audio sistem",
+            "Enkripsi end-to-end",
+        ],
+    };
+    let mut y = 150.0;
+    for bullet in bullets {
+        p.circle_filled(
+            Pos2::new(rect.left() + 22.0, rect.top() + y + 6.0),
+            2.5,
+            theme::ACCENT,
+        );
+        p.text(
+            Pos2::new(rect.left() + 31.0, rect.top() + y),
+            egui::Align2::LEFT_TOP,
+            bullet,
+            FontId::new(11.5, FontFamily::Proportional),
+            theme::MUTED,
+        );
+        y += 19.0;
+    }
+
+    let cta = Rect::from_min_size(
+        Pos2::new(rect.left() + 18.0, rect.bottom() - 44.0),
+        Vec2::new(width - 36.0, 28.0),
+    );
+    p.rect_filled(
+        cta,
+        CornerRadius::same(6),
+        if hovered {
+            theme::ACCENT
+        } else {
+            theme::ACCENT_SOFT
+        },
+    );
+    p.text(
+        cta.center(),
+        egui::Align2::CENTER_CENTER,
+        if mode == AppMode::Host {
+            "Mulai sebagai Host  →"
+        } else {
+            "Mulai berbagi  →"
+        },
+        FontId::new(12.0, FontFamily::Name(theme::FAMILY_SEMIBOLD.into())),
+        if hovered {
+            Color32::WHITE
+        } else {
+            theme::ACCENT
+        },
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.clicked()
+}
+
+pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            widgets::section_heading(ui, "Scene");
+            for preset in LayoutPreset::ALL {
+                if widgets::scene_card(ui, preset, app.scene.preset == preset).clicked() {
+                    app.scene.apply_preset(preset);
+                    app.canvas.selected = None;
+                    app.mark_scene_dirty();
+                }
+                ui.add_space(4.0);
+            }
+            if app.destinations.len() < 3 {
+                ui.add_space(2.0);
+                ui.label(theme::muted("Tekan 1–5 untuk ganti layout."));
+            }
+
+            ui.add_space(14.0);
+            widgets::section_heading(ui, "Sumber");
+            let host_index = app.scene.items.iter().position(|i| i.source_id == HOST_SOURCE_ID);
+            let agent_index = app.scene.items.iter().position(|i| i.source_id != HOST_SOURCE_ID);
+            if widgets::source_card(
+                ui,
+                "Layar PC",
+                "Test pattern · 1920×1080",
+                true,
+                app.canvas.selected == host_index,
+                theme::ACCENT,
+                SourceIcon::Screen,
+            )
+            .clicked()
+            {
+                app.canvas.selected = host_index;
+            }
+            ui.add_space(4.0);
+            if widgets::source_card(
+                ui,
+                "Laptop",
+                "Menunggu koneksi Agent",
+                false,
+                app.canvas.selected == agent_index,
+                theme::MUTED,
+                SourceIcon::Laptop,
+            )
+            .clicked()
+            {
+                app.canvas.selected = agent_index;
+            }
+
+            ui.add_space(14.0);
+            widgets::section_heading(ui, "Pairing");
+            egui::Frame::NONE
+                .fill(theme::PANEL_2)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.label(theme::body("Kode 6 digit + QR"));
+                    ui.add_space(2.0);
+                    ui.label(theme::muted(
+                        "Transport QUIC dan persetujuan Host diaktifkan di Fase 4. UI pairing sudah disiapkan.",
+                    ));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        theme::chip(ui, "FASE 4", theme::WARNING, Color32::from_rgb(0x2A, 0x22, 0x13));
+                        ui.label(theme::muted("mdns · QUIC · relay"));
+                    });
+                });
+
+            ui.add_space(14.0);
+            egui::Frame::NONE
+                .fill(theme::PANEL_2)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.label(theme::heading("Tips"));
+                    ui.add_space(2.0);
+                    ui.label(theme::muted(
+                        "Drag sumber di kanvas untuk memindahkan. Tarik sudut kanan bawah untuk mengubah ukuran. Snap 8 px.",
+                    ));
+                });
+        });
+}
+
+pub fn host_right(app: &mut DuoCastApp, ui: &mut egui::Ui) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                widgets::section_heading(ui, "Audio");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut limiter = app.config.audio.master_limiter;
+                    if ui.checkbox(&mut limiter, theme::muted("Limiter")).changed() {
+                        app.config.audio.master_limiter = limiter;
+                        app.mark_config_dirty();
+                    }
+                });
+            });
+
+            let time = app.now as f32;
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let mic_level = level(time, 0.0, 0.7);
+                let pc_level = level(time, 1.7, 0.55);
+                let laptop_level = level(time, 3.1, 0.0);
+                changed |= widgets::mixer_channel(
+                    ui,
+                    "Mic",
+                    theme::ACCENT,
+                    &mut app.config.audio.mic_gain_db,
+                    &mut app.config.audio.mic_muted,
+                    mic_level,
+                );
+                changed |= widgets::mixer_channel(
+                    ui,
+                    "PC",
+                    theme::SUCCESS,
+                    &mut app.config.audio.pc_gain_db,
+                    &mut app.config.audio.pc_muted,
+                    pc_level,
+                );
+                changed |= widgets::mixer_channel(
+                    ui,
+                    "Laptop",
+                    Color32::from_rgb(0x8E, 0x9B, 0xB5),
+                    &mut app.config.audio.laptop_gain_db,
+                    &mut app.config.audio.laptop_muted,
+                    laptop_level,
+                );
+            });
+            if changed {
+                app.mark_config_dirty();
+            }
+            ui.label(theme::muted("Meter pratinjau memakai test tone 1 kHz."));
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                widgets::section_heading(ui, "Output");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let add = ui.add_enabled(
+                        app.destinations.len() < 3,
+                        egui::Button::new(theme::small("+ Tujuan"))
+                            .fill(theme::PANEL_2)
+                            .stroke(Stroke::new(1.0, theme::LINE)),
+                    );
+                    if add.clicked() {
+                        app.open_destination_editor(None);
+                    }
+                    ui.label(theme::muted(format!("{}/3", app.destinations.len())));
+                });
+            });
+
+            if app.destinations.is_empty() {
+                widgets::empty_state(
+                    ui,
+                    "Belum ada tujuan",
+                    "Tambahkan YouTube, Twitch, atau RTMP kustom. Satu encode dipakai untuk semua tujuan.",
+                );
+                if ui.add(theme::ghost_button("Tambah tujuan RTMP")).clicked() {
+                    app.open_destination_editor(None);
+                }
+            } else {
+                let mut toggle: Option<(String, bool)> = None;
+                let mut edit: Option<Destination> = None;
+                for destination in &app.destinations {
+                    if output_row(ui, destination, &mut toggle, &mut edit) {
+                        // handled below
+                    }
+                }
+                if let Some((id, enabled)) = toggle
+                    && let Some(destination) = app.destinations.iter_mut().find(|d| d.id == id) {
+                        destination.enabled = enabled;
+                        let snapshot = destination.clone();
+                        if let Some(db) = &mut app.db
+                            && let Err(err) = db.upsert_destination(&snapshot) {
+                                app.toast(format!("Output gagal disimpan: {err}"), ToastKind::Error);
+                            }
+                    }
+                if let Some(destination) = edit {
+                    app.open_destination_editor(Some(&destination));
+                }
+            }
+
+            ui.add_space(6.0);
+            let active = app.enabled_output_count();
+            let total = total_upload_kbps(app.config.canvas.bitrate_kbps, active);
+            ui.label(
+                egui::RichText::new(if active == 0 {
+                    "Tidak ada output aktif.".to_owned()
+                } else {
+                    format!("Total upload {} · {} tujuan", format_kbps(total), active)
+                })
+                .font(FontId::new(10.5, FontFamily::Monospace))
+                .color(if active > 2 { theme::WARNING } else { theme::MUTED }),
+            );
+
+            ui.add_space(14.0);
+            widgets::section_heading(ui, "Rekaman");
+            egui::Frame::NONE
+                .fill(theme::PANEL_2)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut enabled = app.config.recording.enabled;
+                        if ui.checkbox(&mut enabled, theme::body("Rekam sesi")).changed() {
+                            app.config.recording.enabled = enabled;
+                            app.mark_config_dirty();
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt("rec_format")
+                                .selected_text(match app.config.recording.format {
+                                    duocast_core::config::RecordingFormat::Mkv => "MKV",
+                                    duocast_core::config::RecordingFormat::Mp4 => "MP4",
+                                })
+                                .width(70.0)
+                                .show_ui(ui, |ui| {
+                                    for (format, label) in [
+                                        (duocast_core::config::RecordingFormat::Mkv, "MKV"),
+                                        (duocast_core::config::RecordingFormat::Mp4, "MP4"),
+                                    ] {
+                                        if ui
+                                            .selectable_value(&mut app.config.recording.format, format, label)
+                                            .clicked()
+                                        {
+                                            app.mark_config_dirty();
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                    ui.label(theme::muted(match &app.config.recording.directory {
+                        Some(path) => path.display().to_string(),
+                        None => app.paths.recordings_dir.display().to_string(),
+                    }));
+                    ui.label(theme::muted("Rekaman memakai encoder yang sama; aktif di Fase 6."));
+                });
+        });
+}
+
+fn output_row(
+    ui: &mut egui::Ui,
+    destination: &Destination,
+    toggle: &mut Option<(String, bool)>,
+    edit: &mut Option<Destination>,
+) -> bool {
+    let mut row_changed = false;
+    egui::Frame::NONE
+        .fill(theme::PANEL_2)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(9))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let color = match destination.platform.as_str() {
+                    "youtube" => theme::LIVE,
+                    "twitch" => Color32::from_rgb(0x91, 0x44, 0xF5),
+                    _ => theme::ACCENT,
+                };
+                theme::status_dot(ui, color, 7.0);
+                ui.label(theme::heading(&destination.name));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut enabled = destination.enabled;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        *toggle = Some((destination.id.clone(), enabled));
+                        row_changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(theme::small("Atur"))
+                                .fill(theme::PANEL_2)
+                                .stroke(Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        *edit = Some(destination.clone());
+                        row_changed = true;
+                    }
+                });
+            });
+            ui.label(theme::muted(redact_url(&destination.rtmp_url)));
+            ui.horizontal(|ui| {
+                theme::chip(
+                    ui,
+                    if destination.enabled {
+                        "SIAP"
+                    } else {
+                        "NONAKTIF"
+                    },
+                    if destination.enabled {
+                        theme::SUCCESS
+                    } else {
+                        theme::MUTED
+                    },
+                    if destination.enabled {
+                        Color32::from_rgb(0x12, 0x2A, 0x1F)
+                    } else {
+                        theme::PANEL_3
+                    },
+                );
+                ui.label(theme::muted("stream key di keychain"));
+            });
+        });
+    ui.add_space(4.0);
+    row_changed
+}
+
+fn level(time: f32, phase: f32, scale: f32) -> f32 {
+    if scale <= 0.0 {
+        return 0.0;
+    }
+    let wave = (time * 2.4 + phase).sin() * 0.5 + 0.5;
+    (0.10 + wave * 0.62 * scale).clamp(0.0, 0.98)
+}
+
+pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.label(theme::panel_heading("Program"));
+        theme::chip(ui, "16:9", theme::MUTED, theme::PANEL_2);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(theme::small("Reset layout"))
+                        .fill(theme::PANEL_2)
+                        .stroke(Stroke::new(1.0, theme::LINE)),
+                )
+                .clicked()
+            {
+                app.scene.apply_preset(app.scene.preset);
+                app.mark_scene_dirty();
+            }
+            let mut safe = app.canvas.safe_area;
+            if ui.checkbox(&mut safe, theme::muted("Safe area")).changed() {
+                app.canvas.safe_area = safe;
+            }
+            ui.label(theme::muted("Zoom · Fit"));
+        });
+    });
+    ui.add_space(6.0);
+
+    if let Some(error) = app.banner.clone() {
+        error_banner(ui, &error, || {});
+        if ui.small_button("Tutup").clicked() {
+            app.clear_error();
+        }
+        ui.add_space(6.0);
+    }
+    if !app.preview_notice_dismissed {
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(0x14, 0x20, 0x36))
+            .stroke(Stroke::new(1.0, theme::ACCENT_SOFT))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    theme::status_dot(ui, theme::ACCENT, 6.0);
+                    ui.label(theme::body(
+                        "Mode pratinjau: kanvas, layout, scene, dan pengaturan sudah aktif.",
+                    ));
+                });
+                ui.label(theme::muted(
+                    "Capture layar asli, transport QUIC, dan encoder RTMP menyusul di fase berikutnya.",
+                ));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(theme::small("Mengerti")).fill(theme::PANEL_2).stroke(Stroke::NONE))
+                        .clicked()
+                    {
+                        app.preview_notice_dismissed = true;
+                    }
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    let outcome = preview::program_canvas(ui, &mut app.scene, &mut app.canvas, app.now);
+    if outcome.commit {
+        app.mark_scene_dirty();
+    }
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        theme::chip(
+            ui,
+            "TEST PATTERN",
+            theme::SUCCESS,
+            Color32::from_rgb(0x12, 0x2A, 0x1F),
+        );
+        theme::chip(ui, "AGENT OFFLINE", theme::MUTED, theme::PANEL_2);
+        if let Some(index) = app.canvas.selected
+            && let Some(item) = app.scene.items.get(index)
+        {
+            ui.label(theme::muted(format!(
+                "{} · {}×{} @ {},{}",
+                if item.source_id == HOST_SOURCE_ID {
+                    "Host"
+                } else {
+                    "Laptop"
+                },
+                item.w,
+                item.h,
+                item.x,
+                item.y
+            )));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let active = app.enabled_output_count();
+            let total = total_upload_kbps(app.config.canvas.bitrate_kbps, active);
+            ui.label(
+                egui::RichText::new(if active == 0 {
+                    "Belum ada output aktif".to_owned()
+                } else {
+                    format!("Upload total {}", format_kbps(total))
+                })
+                .font(FontId::new(11.0, FontFamily::Monospace))
+                .color(if active > 2 {
+                    theme::WARNING
+                } else {
+                    theme::MUTED
+                }),
+            );
+        });
+    });
+
+    ui.add_space(6.0);
+    egui::Frame::NONE
+        .fill(theme::PANEL)
+        .stroke(Stroke::new(1.0, theme::LINE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::muted("Kanvas"));
+                ui.label(theme::mono(format!(
+                    "{}×{}",
+                    app.scene.canvas.width, app.scene.canvas.height
+                )));
+                widgets::separator_vertical(ui);
+                ui.label(theme::muted("Pacing"));
+                ui.label(theme::mono(format!("{} fps", app.config.canvas.fps)));
+                widgets::separator_vertical(ui);
+                ui.label(theme::muted("Encoder"));
+                ui.label(theme::mono(app.config.encoder.preference.to_uppercase()));
+                widgets::separator_vertical(ui);
+                ui.label(theme::muted("Bitrate"));
+                ui.label(theme::mono(format_kbps(app.config.canvas.bitrate_kbps)));
+            });
+        });
+}
+
+fn error_banner(ui: &mut egui::Ui, error: &duocast_core::error::UiError, _on_retry: impl FnOnce()) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(0x2A, 0x16, 0x18))
+        .stroke(Stroke::new(1.0, theme::DANGER))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::status_dot(ui, theme::DANGER, 7.0);
+                ui.vertical(|ui| {
+                    ui.label(theme::heading(error.title()));
+                    ui.label(theme::muted(&error.detail));
+                    ui.label(theme::muted(error.next_step()));
+                });
+            });
+        });
+}
+
+pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(theme::title("Bagikan layar laptop"));
+            ui.label(theme::muted(
+                "Pilih sumber, lalu sambungkan ke Host dengan kode 6 digit. Indikator merah selalu terlihat saat capture aktif.",
+            ));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            theme::chip(ui, "AGENT", theme::LIVE, Color32::from_rgb(0x2A, 0x16, 0x18));
+        });
+    });
+    ui.add_space(12.0);
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+    ui.columns(2, |columns| {
+        egui::Frame::NONE
+            .fill(theme::PANEL)
+            .stroke(Stroke::new(1.0, theme::LINE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(&mut columns[0], |ui| {
+                ui.horizontal(|ui| {
+                    widgets::section_heading(ui, "Sumber layar");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        theme::chip(ui, "TEST PATTERN", theme::SUCCESS, Color32::from_rgb(0x12, 0x2A, 0x1F));
+                    });
+                });
+                preview::source_preview(ui, 16.0 / 9.0, app.now, false);
+            });
+
+        columns[0].add_space(8.0);
+        egui::Frame::NONE
+            .fill(theme::PANEL)
+            .stroke(Stroke::new(1.0, theme::LINE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(&mut columns[0], |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Monitor"));
+                    let monitor = if app.agent.monitor == 0 { "Monitor utama" } else { "Monitor 2" };
+                    egui::ComboBox::from_id_salt("agent_monitor")
+                        .selected_text(monitor)
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut app.agent.monitor, 0, "Monitor utama");
+                            ui.selectable_value(&mut app.agent.monitor, 1, "Monitor 2");
+                        });
+                });
+                ui.label(theme::muted("Window capture menyusul di Fase 2."));
+                ui.add_space(8.0);
+                egui::Frame::NONE
+                    .fill(theme::PANEL_2)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            theme::status_dot(ui, theme::LIVE, 7.0);
+                            ui.label(theme::body("Indikator capture"));
+                        });
+                        ui.label(theme::muted(
+                            "Indikator merah dan tray muncul selama capture aktif. Agent tidak mengirim layar sebelum Host menyetujui.",
+                        ));
+                    });
+            });
+
+        columns[1].add_space(0.0);
+        egui::Frame::NONE
+            .fill(theme::PANEL)
+            .stroke(Stroke::new(1.0, theme::LINE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(&mut columns[1], |ui| {
+                widgets::section_heading(ui, "Audio");
+                ui.checkbox(&mut app.agent.system_audio, theme::body("Audio sistem laptop"));
+                ui.checkbox(&mut app.agent.microphone, theme::body("Mikrofon laptop"));
+                ui.label(theme::muted("Audio dikirim sebagai Opus 48 kHz stereo."));
+
+                ui.add_space(12.0);
+                widgets::section_heading(ui, "Koneksi ke Host");
+                ui.label(theme::muted("Kode pairing"));
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut app.agent.code)
+                        .font(FontId::new(22.0, FontFamily::Name(theme::FAMILY_MONO_BOLD.into())))
+                        .align(egui::Align2::CENTER_CENTER)
+                        .desired_width(f32::INFINITY)
+                        .char_limit(9)
+                        .hint_text("000 000"),
+                );
+                if response.changed() {
+                    app.agent.code.retain(|c| c.is_ascii_digit() || c == ' ' || c == '-');
+                }
+                ui.add_space(4.0);
+                ui.label(theme::muted(format!("Relay: {}", app.config.network.relay_url)));
+                let can_connect = app.agent.code_is_valid();
+                let button = if can_connect {
+                    theme::accent_button("Sambung ke Host")
+                } else {
+                    egui::Button::new(theme::muted("Sambung ke Host"))
+                        .fill(theme::PANEL_3)
+                        .stroke(Stroke::new(1.0, theme::LINE))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                };
+                let connect = ui.add_enabled(can_connect, button);
+                if connect.clicked() {
+                    app.toast(
+                        "Transport QUIC dan pairing diaktifkan di Fase 4. Fondasi kripto dan protokol sudah lulus tes.",
+                        ToastKind::Info,
+                    );
+                }
+                if !can_connect {
+                    ui.label(theme::muted("Masukkan 6 digit kode dari Host."));
+                }
+
+                ui.add_space(12.0);
+                egui::Frame::NONE
+                    .fill(theme::PANEL_2)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.label(theme::heading("Yang sudah aktif"));
+                        for line in [
+                            "Model scene + layout 16:9",
+                            "Protokol kontrol v1 + kripto X25519",
+                            "Penyimpanan profil, scene, tujuan",
+                            "Test pattern video + tone 1 kHz",
+                        ] {
+                            ui.horizontal(|ui| {
+                                theme::status_dot(ui, theme::SUCCESS, 5.0);
+                                ui.label(theme::muted(line));
+                            });
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui.label(theme::muted(
+                    "Capture layar dan transport masuk di Fase 2–4. Tidak ada frame yang dikirim sekarang.",
+                ));
+            });
+    });
+        });
+}

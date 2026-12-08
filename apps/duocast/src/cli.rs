@@ -1,0 +1,115 @@
+//! Command line surface for the desktop binary.
+
+use clap::{Parser, ValueEnum};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ModeArg {
+    Host,
+    Agent,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "duocast",
+    version,
+    about = "DuoCast — dua layar, satu studio.",
+    long_about = "Capture, compose and stream two computers from one desktop app. \
+This build is the Phase 1 foundation: native UI, test pattern, protocol, crypto and local storage."
+)]
+pub struct Cli {
+    /// Start directly in Host or Agent mode (default: role picker).
+    #[arg(long, value_enum)]
+    pub mode: Option<ModeArg>,
+
+    /// Pre-fill a six-digit pairing code (Agent).
+    #[arg(long)]
+    pub code: Option<String>,
+
+    /// Use the deterministic test pattern instead of screen capture.
+    #[arg(long)]
+    pub test_pattern: bool,
+
+    /// Run startup checks without opening a window (test/CI only).
+    #[arg(long)]
+    pub no_ui: bool,
+
+    /// Print a redacted diagnostics report and exit.
+    #[arg(long)]
+    pub diagnostics: bool,
+
+    /// Allow Host and Agent on the same machine for testing.
+    #[arg(long)]
+    pub dev_instance: bool,
+
+    /// Override the application data directory (tests/support).
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+
+    /// Export a redacted diagnostics report to a file (implies --diagnostics).
+    #[arg(long, value_name = "FILE")]
+    pub export: Option<PathBuf>,
+
+    /// Development helper: save the rendered window as PNG, then exit.
+    #[arg(long, value_name = "PNG", hide = true)]
+    pub screenshot: Option<PathBuf>,
+
+    /// Development helper: open the settings dialog on launch.
+    #[arg(long, hide = true)]
+    pub open_settings: bool,
+
+    /// Development helper: open the diagnostics dialog on launch.
+    #[arg(long, hide = true)]
+    pub open_diagnostics: bool,
+}
+
+impl Cli {
+    pub fn instance_name(&self) -> String {
+        let mode = match self.mode {
+            Some(ModeArg::Host) => "host",
+            Some(ModeArg::Agent) => "agent",
+            None => "default",
+        };
+        if self.dev_instance {
+            format!("{mode}-dev")
+        } else {
+            mode.to_owned()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_phase_one_flags() {
+        let cli = Cli::try_parse_from([
+            "duocast",
+            "--mode",
+            "agent",
+            "--code",
+            "123456",
+            "--no-ui",
+            "--dev-instance",
+        ])
+        .unwrap();
+        assert_eq!(cli.mode, Some(ModeArg::Agent));
+        assert_eq!(cli.code.as_deref(), Some("123456"));
+        assert!(cli.no_ui);
+        assert_eq!(cli.instance_name(), "agent-dev");
+        assert!(cli.screenshot.is_none());
+    }
+
+    #[test]
+    fn defaults_to_role_picker() {
+        let cli = Cli::try_parse_from(["duocast"]).unwrap();
+        assert!(cli.mode.is_none());
+        assert_eq!(cli.instance_name(), "default");
+    }
+
+    #[test]
+    fn rejects_unknown_mode() {
+        assert!(Cli::try_parse_from(["duocast", "--mode", "relay"]).is_err());
+    }
+}

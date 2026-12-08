@@ -1,0 +1,413 @@
+//! DuoCast desktop entry point.
+//!
+//! Phase 1 starts the native shell, loads configuration/database defensively and
+//! proves the protocol/test-pattern foundation in `--no-ui` mode. Later phases add
+//! capture, transport and output.
+
+mod cli;
+
+use std::fs::File;
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::Context;
+use clap::Parser;
+use fs2::FileExt;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::prelude::*;
+
+use duocast_core::config::Config;
+use duocast_core::ids::normalize_pair_code;
+use duocast_core::paths::AppPaths;
+use duocast_core::scene::Scene;
+use duocast_core::state::AppMode;
+use duocast_core::test_pattern::{TestPattern, TestTone, peak_level};
+use duocast_protocol::{
+    ReplayWindow,
+    control::{ControlMessage, decode_frame, encode_frame},
+    crypto::{Direction, KeyPair, SessionCipher, SessionKeys},
+    media::{VideoFlags, VideoFrame, VideoHeader},
+};
+use duocast_storage::Database;
+use duocast_ui::{Bootstrap, DuoCastApp, Screen};
+
+use crate::cli::{Cli, ModeArg};
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("DuoCast fatal: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let paths = cli
+        .data_dir
+        .clone()
+        .map(AppPaths::with_root)
+        .unwrap_or_else(AppPaths::discover);
+    paths.ensure().context("membuat folder aplikasi")?;
+
+    let _log_guard = init_logging(&paths)?;
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        "DuoCast starting"
+    );
+
+    let _lock = InstanceLock::acquire(&paths.lock_file(&cli.instance_name()))?;
+
+    let load = Config::load_or_default(&paths);
+    if let Some(warning) = &load.warning {
+        tracing::warn!(%warning, "configuration repaired");
+    }
+    let config = load.config;
+
+    let db = match Database::open(&paths.database_file()) {
+        Ok(db) => Some(db),
+        Err(error) => {
+            tracing::error!(%error, "database unavailable");
+            None
+        }
+    };
+
+    if cli.diagnostics || cli.export.is_some() {
+        let report = diagnostics_text(&paths, &config, db.as_ref());
+        if let Some(path) = &cli.export {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, &report)?;
+            println!("Diagnostik ditulis ke {}", path.display());
+        } else {
+            println!("{report}");
+        }
+        return Ok(());
+    }
+
+    if cli.no_ui {
+        let report = headless_report(&paths, &config, db.as_ref())?;
+        let json = serde_json::to_string_pretty(&report)?;
+        if let Some(path) = &cli.export {
+            std::fs::write(path, &json)?;
+        }
+        println!("{json}");
+        return Ok(());
+    }
+
+    let code = cli.code.as_deref().and_then(normalize_pair_code);
+    if cli.code.is_some() && code.is_none() {
+        tracing::warn!("kode pairing diabaikan: harus 6 digit");
+    }
+
+    let (mode, screen) = match cli.mode {
+        Some(ModeArg::Host) => (AppMode::Host, Some(Screen::Host)),
+        Some(ModeArg::Agent) => (AppMode::Agent, Some(Screen::Agent)),
+        None => (AppMode::Host, None),
+    };
+    let bootstrap = Bootstrap {
+        mode,
+        screen,
+        agent_code: code,
+        screenshot: cli.screenshot.clone(),
+        open_settings: cli.open_settings,
+        open_diagnostics: cli.open_diagnostics,
+    };
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_app_id("duocast")
+        .with_title("DuoCast")
+        .with_inner_size([1100.0, 660.0])
+        .with_min_inner_size([1024.0, 640.0])
+        .with_icon(Arc::new(app_icon()));
+
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Wgpu,
+        centered: true,
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        ..Default::default()
+    };
+
+    let warning = load.warning.clone();
+    eframe::run_native(
+        "DuoCast",
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(DuoCastApp::new(
+                cc, paths, config, warning, db, bootstrap,
+            )))
+        }),
+    )
+    .map_err(|error| anyhow::anyhow!("eframe: {error}"))?;
+    Ok(())
+}
+
+struct InstanceLock {
+    _file: File,
+}
+
+impl InstanceLock {
+    fn acquire(path: &Path) -> anyhow::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("membuka lock {}", path.display()))?;
+        file.try_lock_exclusive().map_err(|_| {
+            anyhow::anyhow!(
+                "DuoCast sudah berjalan untuk mode ini. Tutup instance lain atau gunakan --dev-instance."
+            )
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
+fn init_logging(paths: &AppPaths) -> anyhow::Result<tracing_appender::non_blocking::WorkerGuard> {
+    let file_appender = tracing_appender::rolling::daily(paths.logs_dir(), "duocast.log");
+    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(
+            "info,eframe=warn,egui=warn,wgpu=warn,naga=warn,winit=warn,duocast_core=info,duocast_protocol=info,duocast_storage=info,duocast_ui=info",
+        )
+    });
+
+    let file_layer = tracing_subscriber::fmt::layer()
+        .json()
+        .with_ansi(false)
+        .with_writer(non_blocking)
+        .with_target(true);
+
+    let console_layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
+        .with_target(false);
+
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(file_layer)
+        .with(console_layer)
+        .try_init()
+        .map_err(|error| anyhow::anyhow!("tracing: {error}"))?;
+    Ok(guard)
+}
+
+fn headless_report(
+    paths: &AppPaths,
+    config: &Config,
+    db: Option<&Database>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut checks = serde_json::Map::new();
+
+    let mut pattern = TestPattern::new(320, 180);
+    let frame = pattern.render(std::time::Duration::from_millis(250));
+    let pattern_hash = fnv1a(frame);
+    checks.insert(
+        "test_pattern".into(),
+        serde_json::json!({ "ok": frame.len() == 320 * 180 * 4 && frame.iter().any(|b| *b != 0), "hash": format!("{pattern_hash:016x}") }),
+    );
+
+    let mut tone = TestTone::new(48_000);
+    let mut audio = vec![0.0f32; 4_800 * 2];
+    tone.fill_stereo(&mut audio);
+    let peak = peak_level(&audio);
+    checks.insert(
+        "test_tone".into(),
+        serde_json::json!({ "ok": peak > 0.11 && peak < 0.13, "peak": peak }),
+    );
+
+    let host = KeyPair::from_secret_bytes([0x11; 32]);
+    let agent = KeyPair::from_secret_bytes([0x22; 32]);
+    let shared = host.diffie_hellman(agent.public_bytes());
+    let keys = SessionKeys::derive(
+        "HEADLESS-ROOM",
+        host.public_bytes(),
+        agent.public_bytes(),
+        shared,
+    )?;
+    let sas_a = keys.sas();
+    let sas_b = SessionKeys::derive(
+        "HEADLESS-ROOM",
+        host.public_bytes(),
+        agent.public_bytes(),
+        shared,
+    )?
+    .sas();
+    checks.insert(
+        "x25519_hkdf_sas".into(),
+        serde_json::json!({ "ok": sas_a == sas_b && sas_a.len() == 6, "sas": sas_a }),
+    );
+
+    let cipher = SessionCipher::new(keys.media_key(), Direction::AgentToHost)?;
+    let header = VideoHeader::new(VideoFlags::keyframe(), 1, 0, 320, 180);
+    let sealed = VideoFrame::seal(&cipher, header, b"headless-h264")?;
+    let (decoded_header, payload) = VideoFrame::open(&cipher, &sealed)?;
+    checks.insert(
+        "media_aead".into(),
+        serde_json::json!({ "ok": decoded_header.frame_id == 1 && payload == b"headless-h264", "bytes": sealed.len() }),
+    );
+
+    let hello = ControlMessage::Hello {
+        proto: duocast_protocol::PROTOCOL_VERSION,
+        room_id: "HEADLESSROOM".into(),
+        device_name: "headless".into(),
+        platform: std::env::consts::OS.into(),
+        pubkey: "test".into(),
+    };
+    let encoded = encode_frame(&hello)?;
+    let decoded = decode_frame(&encoded)?;
+    checks.insert(
+        "control_roundtrip".into(),
+        serde_json::json!({ "ok": decoded == hello, "bytes": encoded.len() }),
+    );
+
+    let mut replay = ReplayWindow::new();
+    let replay_ok = replay.check_and_update(1) && !replay.check_and_update(1);
+    checks.insert(
+        "replay_window".into(),
+        serde_json::json!({ "ok": replay_ok }),
+    );
+
+    let scene = Scene::default();
+    let layout_ok = scene
+        .items
+        .iter()
+        .all(|item| item.rect().is_inside(scene.canvas.rect()));
+    checks.insert(
+        "layout".into(),
+        serde_json::json!({ "ok": layout_ok, "items": scene.items.len(), "canvas": format!("{}x{}", scene.canvas.width, scene.canvas.height) }),
+    );
+
+    let mut config_check = config.clone();
+    let config_ok = config_check.sanitize().is_empty();
+    checks.insert(
+        "config".into(),
+        serde_json::json!({ "ok": config_ok, "path": paths.config_file().to_string_lossy() }),
+    );
+
+    if let Some(db) = db {
+        let schema = db.schema_version().ok();
+        let integrity = db.check_integrity().unwrap_or(false);
+        let scenes = db.list_scenes("default").map(|s| s.len()).ok();
+        let destinations = db.list_destinations("default").map(|d| d.len()).ok();
+        checks.insert(
+            "database".into(),
+            serde_json::json!({ "ok": integrity, "schema": schema, "scenes": scenes, "destinations": destinations }),
+        );
+    } else {
+        checks.insert(
+            "database".into(),
+            serde_json::json!({ "ok": false, "error": "unavailable" }),
+        );
+    }
+
+    let all_ok = checks
+        .values()
+        .all(|value| value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false));
+
+    Ok(serde_json::json!({
+        "ok": all_ok,
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": duocast_protocol::PROTOCOL_VERSION,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "data_dir": paths.config_dir.to_string_lossy(),
+        "checks": checks,
+    }))
+}
+
+fn diagnostics_text(paths: &AppPaths, config: &Config, db: Option<&Database>) -> String {
+    let mut out = String::new();
+    out.push_str("DuoCast diagnostics\n");
+    out.push_str(&format!("version: {}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!(
+        "protocol: {}\n",
+        duocast_protocol::PROTOCOL_VERSION
+    ));
+    out.push_str(&format!(
+        "os: {} / {}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    out.push_str("renderer: wgpu (eframe)\n");
+    out.push_str(&format!("config: {}\n", paths.config_file().display()));
+    out.push_str(&format!("database: {}\n", paths.database_file().display()));
+    out.push_str(&format!("logs: {}\n", paths.logs_dir().display()));
+    out.push_str(&format!("relay: {}\n", config.network.relay_url));
+    out.push_str(&format!(
+        "canvas: {}x{} @ {} fps, {} kbps\n",
+        config.canvas.width, config.canvas.height, config.canvas.fps, config.canvas.bitrate_kbps
+    ));
+    out.push_str(&format!("encoder: {}\n", config.encoder.preference));
+    out.push_str("stream_keys: <keychain, not reported>\n");
+    if let Some(db) = db {
+        out.push_str(&format!("db_schema: {:?}\n", db.schema_version().ok()));
+        out.push_str(&format!("db_integrity: {:?}\n", db.check_integrity().ok()));
+        out.push_str(&format!(
+            "scenes: {:?}\ndestinations: {:?}\n",
+            db.list_scenes("default").map(|s| s.len()).ok(),
+            db.list_destinations("default").map(|d| d.len()).ok()
+        ));
+    } else {
+        out.push_str("database: unavailable\n");
+    }
+    out
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn app_icon() -> egui::IconData {
+    let size = 64u32;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let mut put = |x: u32, y: u32, color: [u8; 4]| {
+        let index = ((y * size + x) * 4) as usize;
+        rgba[index..index + 4].copy_from_slice(&color);
+    };
+    for y in 0..size {
+        for x in 0..size {
+            let dx = if x < 14 { 14 - x } else { x.saturating_sub(50) };
+            let dy = if y < 14 { 14 - y } else { y.saturating_sub(50) };
+            if dx * dx + dy * dy <= 196 {
+                put(x, y, [0x4F, 0x8C, 0xFF, 255]);
+            }
+        }
+    }
+    for (x0, y0, x1, y1) in [(14, 19, 30, 35), (32, 24, 48, 40)] {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                put(x, y, [255, 255, 255, 255]);
+            }
+        }
+    }
+    for y in 12..19 {
+        for x in 49..56 {
+            let dx = x as i32 - 52;
+            let dy = y as i32 - 15;
+            if dx * dx + dy * dy <= 12 {
+                put(x, y, [0xFF, 0x4D, 0x4F, 255]);
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: size,
+        height: size,
+    }
+}

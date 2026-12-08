@@ -1,0 +1,27 @@
+[package]
+name = "duocast"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "DuoCast desktop application (Host and Agent modes)."
+default-run = "duocast"
+
+[[bin]]
+name = "duocast"
+path = "src/main.rs"
+
+[dependencies]
+duocast-core.workspace = true
+duocast-protocol.workspace = true
+duocast-storage.workspace = true
+duocast-ui.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+eframe.workspace = true
+egui.workspace = true
+fs2 = "0.4"

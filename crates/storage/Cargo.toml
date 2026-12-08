@@ -1,0 +1,19 @@
+[package]
+name = "duocast-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local SQLite persistence and OS keychain integration for DuoCast."
+
+[dependencies]
+duocast-core.workspace = true
+rusqlite.workspace = true
+keyring.workspace = true
+serde.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
