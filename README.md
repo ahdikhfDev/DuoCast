@@ -19,11 +19,11 @@
 - **Agent share shell** — source preview, monitor selector, system/mic audio toggles, capture consent state, pairing code entry, relay address and a red capture indicator.
 - **Pairing-ready protocol** — control messages v1 (MessagePack + `u32` framing), X25519 → HKDF → ChaCha20-Poly1305, six-character SAS, media headers for H.264/Opus, AEAD framing and a 1024-packet replay window.
 - **QUIC transport core** — `quinn` + TLS 1.3 with ALPN `duocast/1`, room/pair-code gate, Host approval callback, encrypted control channel and one encrypted uni stream per video frame. `--transport-test` pairs Host and Agent over real UDP loopback and verifies SAS, control and a 4 KiB frame.
-- **Live Host ↔ Agent link** — the Agent enters `IP:port` + 6-digit code, the Host approves the SAS, and the Agent sends 960×540 JPEG preview frames at 15 fps. The Host decodes them into the compositor's laptop source; `AGENT LIVE` and `LAPTOP · LIVE` reflect the remote session. See [host-linked.png](docs/screenshots/host-linked.png) and [agent-linked.png](docs/screenshots/agent-linked.png).
+- **Live Host ↔ Agent link** — the Agent enters `IP:port` + 6-digit code, the Host approves the SAS, and the Agent sends 960×540 JPEG preview frames at 15 fps. The Host decodes them into the compositor's laptop source; `AGENT LIVE` and `LAPTOP · LIVE` reflect the remote session. If the Host restarts, the Agent retries with 1/2/4/8 s backoff and reconnects. See [host-linked.png](docs/screenshots/host-linked.png) and [agent-linked.png](docs/screenshots/agent-linked.png).
 - **Local-first storage** — SQLite schema + migrations, profiles/scenes/destinations, session history and settings. Stream keys go to the OS keychain only, never SQLite/TOML/logs.
 - **Deterministic test source** — SMPTE-style bars, moving box, A/V sync flash, timecode and a 1 kHz beep every second, all generated in code.
 - **Operational hygiene** — config repair with backup, atomic saves, single-instance lock, rolling JSON logs, redacted diagnostics, `--no-ui` headless checks and a development screenshot flag.
-- **Quality gates** — 119 unit/property/GPU/QUIC/link tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
+- **Quality gates** — 120 unit/property/GPU/QUIC/link/reconnect tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
 
 ![Role picker](docs/screenshots/role-select.png)
 
@@ -33,7 +33,7 @@ These are intentional Phase 3+ items, not hidden stubs:
 
 - macOS ScreenCaptureKit and Linux PipeWire/X11 capture.
 - Shared-texture import on DX12/non-Vulkan backends; those machines currently use the 960×540 CPU fallback.
-- mDNS discovery, reconnect/keyframe loop and the relay server.
+- mDNS discovery, keyframe/stats loop, trusted-session resume and the relay server.
 - H.264 encode/decode; the live link currently carries a JPEG preview payload over the final frame envelope.
 - H.264/Opus encode/decode, jitter buffer and A/V clock sync.
 - RTMP muxing, fan-out, recording and connection tests.
@@ -101,7 +101,7 @@ docs/               planning baseline + implementation status
 assets/             DuoCast icon, bundled fonts and licenses
 ```
 
-The design follows the planning set's separation: capture → compose → one encode → RTMP fan-out. On Windows/Vulkan, WGC frames stay on the GPU and feed the compositor through a shared-texture ring; when the backend or adapter cannot import them, the app falls back to one 960×540 upload per frame. The GPU then composes the 1920×1080 program texture that the preview reads. On the Agent side, the current preview path encodes JPEG from the CPU capture and sends it over the encrypted QUIC frame envelope; the Host decodes it into the laptop source. H.264/GPU encode, mDNS and reconnect are the remaining Phase 4 work. The UI never invents a live state; phases are surfaced in the interface and in [IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
+The design follows the planning set's separation: capture → compose → one encode → RTMP fan-out. On Windows/Vulkan, WGC frames stay on the GPU and feed the compositor through a shared-texture ring; when the backend or adapter cannot import them, the app falls back to one 960×540 upload per frame. The GPU then composes the 1920×1080 program texture that the preview reads. On the Agent side, the current preview path encodes JPEG from the CPU capture and sends it over the encrypted QUIC frame envelope; the Host decodes it into the laptop source. The Agent auto-reconnects with backoff if the Host restarts. H.264/GPU encode and mDNS are the remaining Phase 4 work. The UI never invents a live state; phases are surfaced in the interface and in [IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
 
 ## Documentation
 

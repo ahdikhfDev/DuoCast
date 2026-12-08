@@ -676,10 +676,18 @@ impl DuoCastApp {
                         jpeg_bytes as f32 / 1024.0
                     );
                 }
+                AgentEvent::Reconnecting { attempt, delay_ms } => {
+                    self.agent_link_sas = None;
+                    self.link_status =
+                        format!("Menyambung ulang (percobaan {attempt}, {delay_ms} ms)…");
+                }
                 AgentEvent::Disconnected { reason } => {
-                    self.link_status = format!("Host terputus: {reason}");
-                    self.toast("Koneksi ke Host terputus.", ToastKind::Warning);
-                    drop_agent_link = true;
+                    self.agent_link_sas = None;
+                    self.link_status = format!("Host terputus: {reason} — mencoba lagi…");
+                    self.toast(
+                        "Koneksi ke Host terputus; mencoba lagi.",
+                        ToastKind::Warning,
+                    );
                 }
                 AgentEvent::Error(error) => {
                     self.link_status = error.clone();

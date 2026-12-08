@@ -431,6 +431,13 @@ impl AgentSession {
         self.control.recv().await
     }
 
+    /// A `'static` future that resolves when the QUIC connection closes. It
+    /// owns a cloned connection so it can be selected while the session sends.
+    pub fn closed(&self) -> impl std::future::Future<Output = TransportError> + 'static {
+        let connection = self.connection.clone();
+        async move { TransportError::Quic(connection.closed().await) }
+    }
+
     /// Send one encrypted video payload on a new uni stream. The header uses
     /// the protocol's H.264 framing even while the payload is still a test
     /// payload; the next encoder step only replaces the bytes.
@@ -483,6 +490,12 @@ impl HostSession {
 
     pub fn remote_addr(&self) -> SocketAddr {
         self.connection.remote_address()
+    }
+
+    /// Gracefully close the session so the Agent reconnects immediately
+    /// instead of waiting for the 10 s QUIC idle timeout.
+    pub fn close(&self) {
+        self.connection.close(0u32.into(), b"host stop");
     }
 
     pub async fn send_control(&mut self, message: &ControlMessage) -> Result<(), TransportError> {

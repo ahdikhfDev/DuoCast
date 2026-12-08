@@ -81,6 +81,10 @@ pub enum AgentEvent {
         height: u32,
         jpeg_bytes: usize,
     },
+    Reconnecting {
+        attempt: usize,
+        delay_ms: u64,
+    },
     Disconnected {
         reason: String,
     },
@@ -151,6 +155,10 @@ impl HostLink {
             pair_code,
             host_name: host_name(),
         };
+        Self::start_with_room(bind, room)
+    }
+
+    pub fn start_with_room(bind: SocketAddr, room: HostRoom) -> Result<Self, SessionError> {
         let (event_tx, event_rx) = mpsc::channel();
         let (command_tx, command_rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(None));
@@ -277,6 +285,7 @@ async fn host_loop(
         });
         loop {
             if stop.load(Ordering::Acquire) {
+                session.close();
                 break;
             }
             let video = tokio::select! {
@@ -324,6 +333,10 @@ async fn host_loop(
             }
         }
     }
+    server.close();
+    // Let the endpoint driver flush the CONNECTION_CLOSE before the runtime
+    // and its UDP socket are torn down.
+    tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
 struct InputFrame {
@@ -439,39 +452,90 @@ async fn agent_loop(
     sas_slot: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
 ) {
-    let session = AgentSession::connect(
-        addr,
-        JoinRoom { room_id, pair_code },
-        device_name,
-        std::env::consts::OS,
-    )
-    .await;
-    let mut session = match session {
-        Ok(session) => session,
-        Err(error) => {
-            let _ = events.send(AgentEvent::Error(error.to_string()));
+    let mut attempt = 0usize;
+    loop {
+        if stop.load(Ordering::Acquire) {
             return;
         }
-    };
-    let sas = session.sas().to_owned();
-    *sas_slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(sas.clone());
-    if events
-        .send(AgentEvent::Connected {
-            sas,
-            remote: addr.to_string(),
-        })
-        .is_err()
-    {
-        return;
+        let connect = AgentSession::connect(
+            addr,
+            JoinRoom {
+                room_id: room_id.clone(),
+                pair_code: pair_code.clone(),
+            },
+            device_name.clone(),
+            std::env::consts::OS,
+        )
+        .await;
+        match connect {
+            Ok(mut session) => {
+                attempt = 0;
+                let sas = session.sas().to_owned();
+                *sas_slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(sas.clone());
+                if events
+                    .send(AgentEvent::Connected {
+                        sas,
+                        remote: addr.to_string(),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                let session_result = run_agent_session(&mut session, &events, &input, &stop).await;
+                if let Err(error) = session_result {
+                    let _ = events.send(AgentEvent::Disconnected {
+                        reason: error.to_string(),
+                    });
+                }
+            }
+            Err(TransportError::Rejected { code, message }) => {
+                // The Host rejected the room/code or the user pressed Tolak;
+                // retrying would hammer the approval gate.
+                let _ = events.send(AgentEvent::Error(format!("{code}: {message}")));
+                return;
+            }
+            Err(_) => {
+                // Network/timeout: fall through to the reconnect backoff.
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let delay = reconnect_delay(attempt);
+        attempt = (attempt + 1).min(4);
+        if events
+            .send(AgentEvent::Reconnecting {
+                attempt,
+                delay_ms: delay.as_millis() as u64,
+            })
+            .is_err()
+        {
+            return;
+        }
+        tokio::time::sleep(delay).await;
     }
+}
 
+async fn run_agent_session(
+    session: &mut AgentSession,
+    events: &Sender<AgentEvent>,
+    input: &Arc<Mutex<Option<InputFrame>>>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), TransportError> {
     let started = Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_millis(1_000 / u64::from(TARGET_FPS)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let closed = session.closed();
+    tokio::pin!(closed);
     loop {
-        ticker.tick().await;
+        tokio::select! {
+            error = &mut closed => {
+                return Err(error);
+            }
+            _ = ticker.tick() => {}
+        }
         if stop.load(Ordering::Acquire) {
-            break;
+            return Ok(());
         }
         let Some(frame) = input
             .lock()
@@ -505,13 +569,17 @@ async fn agent_loop(
                     jpeg_bytes: jpeg.len(),
                 });
             }
-            Err(error) => {
-                let _ = events.send(AgentEvent::Disconnected {
-                    reason: error.to_string(),
-                });
-                break;
-            }
+            Err(error) => return Err(error),
         }
+    }
+}
+
+fn reconnect_delay(attempt: usize) -> Duration {
+    match attempt {
+        0 => Duration::from_secs(1),
+        1 => Duration::from_secs(2),
+        2 => Duration::from_secs(4),
+        _ => Duration::from_secs(8),
     }
 }
 
@@ -649,6 +717,92 @@ mod tests {
         let frame = host.take_frame().expect("frame");
         assert_eq!((frame.width, frame.height), (96, 54));
         assert_eq!(frame.rgba.len(), 96 * 54 * 4);
+    }
+
+    #[test]
+    fn agent_reconnects_after_host_restart() {
+        let room = HostRoom {
+            room_id: "RECONNECT123".into(),
+            pair_code: "654321".into(),
+            host_name: "Studio-PC".into(),
+        };
+        let host =
+            HostLink::start_with_room("127.0.0.1:0".parse().unwrap(), room.clone()).expect("host");
+        let listening = wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::Listening { .. })
+        });
+        let HostEvent::Listening { addr } = listening else {
+            unreachable!()
+        };
+        let agent = AgentLink::connect(
+            addr,
+            room.room_id.clone(),
+            room.pair_code.clone(),
+            "Laptop-Test",
+        )
+        .expect("agent");
+        let request = wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::PairRequest { .. })
+        });
+        let HostEvent::PairRequest { id, .. } = &request else {
+            unreachable!()
+        };
+        host.approve(*id, true);
+        wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::Ready { .. })
+        });
+        wait_agent(&agent, Duration::from_secs(3), |event| {
+            matches!(event, AgentEvent::Connected { .. })
+        });
+        agent.submit_frame(48, 27, gradient(48, 27));
+        wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::Frame { .. })
+        });
+
+        // Kill the Host; the Agent should enter its backoff loop.
+        drop(host);
+        wait_agent(&agent, Duration::from_secs(4), |event| {
+            matches!(
+                event,
+                AgentEvent::Disconnected { .. } | AgentEvent::Reconnecting { .. }
+            )
+        });
+
+        // Restart the same room on the same UDP address.
+        let restart_started = Instant::now();
+        let host2 = loop {
+            match HostLink::start_with_room(addr, room.clone()) {
+                Ok(host) => break host,
+                Err(error) => {
+                    assert!(
+                        restart_started.elapsed() < Duration::from_secs(2),
+                        "host restart bind: {error}"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        };
+        let request = wait_host(&host2, Duration::from_secs(5), |event| {
+            matches!(event, HostEvent::PairRequest { .. })
+        });
+        let HostEvent::PairRequest { id, .. } = &request else {
+            unreachable!()
+        };
+        host2.approve(*id, true);
+        wait_host(&host2, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::Ready { .. })
+        });
+        wait_agent(&agent, Duration::from_secs(5), |event| {
+            matches!(event, AgentEvent::Connected { .. })
+        });
+        agent.submit_frame(32, 18, gradient(32, 18));
+        let frame = wait_host(&host2, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::Frame { .. })
+        });
+        let HostEvent::Frame { width, height, .. } = frame else {
+            unreachable!()
+        };
+        assert_eq!((width, height), (32, 18));
     }
 
     #[test]
