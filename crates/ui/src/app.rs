@@ -6,6 +6,7 @@
 
 use std::time::{Duration, Instant};
 
+use duocast_capture::{AudioLevels, CaptureEngine, CaptureStatus, MonitorInfo};
 use duocast_core::config::Config;
 use duocast_core::error::UiError;
 use duocast_core::ids::{format_pair_code, new_pair_code, normalize_pair_code};
@@ -37,6 +38,7 @@ pub struct Bootstrap {
     pub screenshot: Option<std::path::PathBuf>,
     pub open_settings: bool,
     pub open_diagnostics: bool,
+    pub auto_capture: bool,
 }
 
 impl Default for Bootstrap {
@@ -48,6 +50,7 @@ impl Default for Bootstrap {
             screenshot: None,
             open_settings: false,
             open_diagnostics: false,
+            auto_capture: false,
         }
     }
 }
@@ -108,6 +111,14 @@ pub struct DuoCastApp {
     pub screen: Screen,
     pub phase: AppPhase,
     pub(crate) canvas: CanvasState,
+    pub capture: Option<CaptureEngine>,
+    pub capture_texture: Option<egui::TextureHandle>,
+    pub capture_frame_size: Option<(u32, u32)>,
+    pub last_capture_sequence: u64,
+    pub audio_levels: AudioLevels,
+    pub monitors: Vec<MonitorInfo>,
+    pub selected_monitor: usize,
+    pub capture_stalled: bool,
     pub agent: AgentState,
     pub toast: Option<Toast>,
     pub banner: Option<UiError>,
@@ -160,6 +171,14 @@ impl DuoCastApp {
             }),
             phase: AppPhase::Ready,
             canvas: CanvasState::default(),
+            capture: None,
+            capture_texture: None,
+            capture_frame_size: None,
+            last_capture_sequence: 0,
+            audio_levels: AudioLevels::default(),
+            monitors: CaptureEngine::list_monitors(),
+            selected_monitor: 0,
+            capture_stalled: false,
             agent: AgentState::new(bootstrap.agent_code),
             toast: None,
             banner: config_warning
@@ -193,6 +212,9 @@ impl DuoCastApp {
         }
         if bootstrap.open_diagnostics {
             app.open_diagnostics();
+        }
+        if bootstrap.auto_capture {
+            app.start_capture();
         }
         app
     }
@@ -286,6 +308,116 @@ impl DuoCastApp {
     pub fn open_diagnostics(&mut self) {
         self.diagnostics = DiagnosticsState::collect(&self.paths, self.db.as_ref(), &self.config);
         self.show_diagnostics = true;
+    }
+
+    pub fn capture_active(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    pub fn start_capture(&mut self) {
+        self.stop_capture();
+        if self.monitors.is_empty() {
+            self.set_error(UiError::new(
+                duocast_core::ErrorCode::CaptureUnsupported,
+                "Tidak ada monitor yang bisa ditangkap.",
+            ));
+            return;
+        }
+        match CaptureEngine::start(self.selected_monitor, true, true) {
+            Ok(engine) => {
+                self.capture = Some(engine);
+                self.capture_texture = None;
+                self.capture_frame_size = None;
+                self.last_capture_sequence = 0;
+                self.capture_stalled = false;
+                self.toast(
+                    "Capture layar dimulai. Cek preview dan meter audio.",
+                    ToastKind::Success,
+                );
+            }
+            Err(error) => {
+                self.set_error(UiError::new(error.code, error.message));
+            }
+        }
+    }
+
+    pub fn stop_capture(&mut self) {
+        if let Some(mut engine) = self.capture.take() {
+            engine.stop();
+            self.toast("Capture layar dihentikan.", ToastKind::Info);
+        }
+        self.capture_texture = None;
+        self.capture_frame_size = None;
+        self.last_capture_sequence = 0;
+        self.capture_stalled = false;
+        self.audio_levels = AudioLevels::default();
+    }
+
+    fn sync_capture(&mut self, ctx: &egui::Context) {
+        let Some(engine) = self.capture.as_ref() else {
+            return;
+        };
+        let status = engine.status();
+        let levels = engine.audio_levels();
+        let frame = engine.latest_frame();
+        let monitor_name = engine.monitor().name.clone();
+        self.audio_levels = levels;
+
+        match status {
+            CaptureStatus::Error { code, message } => {
+                self.capture.take();
+                self.capture_texture = None;
+                self.capture_frame_size = None;
+                self.set_error(UiError::new(code, message));
+                return;
+            }
+            CaptureStatus::Stalled => {
+                if !self.capture_stalled {
+                    self.capture_stalled = true;
+                    tracing::warn!(monitor = %monitor_name, "capture stalled");
+                }
+                return;
+            }
+            CaptureStatus::Stopped => {
+                self.capture.take();
+                self.capture_texture = None;
+                self.capture_frame_size = None;
+                self.toast("Capture layar berhenti.", ToastKind::Warning);
+                return;
+            }
+            CaptureStatus::Starting | CaptureStatus::Running => {
+                self.capture_stalled = false;
+            }
+        }
+
+        let Some(frame) = frame else {
+            return;
+        };
+        if frame.sequence == self.last_capture_sequence {
+            return;
+        }
+        let expected = frame.width as usize * frame.height as usize * 4;
+        if frame.rgba.len() != expected {
+            tracing::warn!(
+                actual = frame.rgba.len(),
+                expected,
+                "capture frame size mismatch"
+            );
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [frame.width as usize, frame.height as usize],
+            &frame.rgba,
+        );
+        match &mut self.capture_texture {
+            Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.capture_texture =
+                    Some(ctx.load_texture("duocast-capture", image, egui::TextureOptions::LINEAR));
+            }
+        }
+        self.capture_frame_size = Some((frame.width, frame.height));
+        self.last_capture_sequence = frame.sequence;
     }
 
     pub fn open_destination_editor(&mut self, destination: Option<&Destination>) {
@@ -511,7 +643,11 @@ impl DuoCastApp {
                 ui.horizontal_centered(|ui| {
                     theme::status_dot(ui, theme::SUCCESS, 6.0);
                     ui.label(theme::muted(if self.screen == Screen::Host {
-                        "Preview · test pattern"
+                        if self.capture_active() {
+                            "Capture layar · live"
+                        } else {
+                            "Preview · test pattern"
+                        }
                     } else {
                         "Siap · tanpa koneksi"
                     }));
@@ -626,6 +762,7 @@ impl eframe::App for DuoCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
+        self.sync_capture(&ctx);
         self.handle_shortcuts(&ctx);
         self.top_bar(ui);
         self.status_bar(ui);
@@ -689,7 +826,7 @@ impl eframe::App for DuoCastApp {
 
         self.frames_rendered += 1;
         if let Some(path) = self.screenshot.clone()
-            && self.frames_rendered >= 8
+            && self.frames_rendered >= 40
             && !self.screenshot_requested
         {
             self.screenshot_requested = true;

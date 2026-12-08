@@ -16,6 +16,7 @@ use fs2::FileExt;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
+use duocast_capture::{CaptureEngine, CaptureStatus};
 use duocast_core::config::Config;
 use duocast_core::ids::normalize_pair_code;
 use duocast_core::paths::AppPaths;
@@ -87,6 +88,19 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if cli.capture_test || cli.capture_save.is_some() {
+        let report = capture_test(&cli)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("capture test tidak menerima frame/audio");
+        }
+        return Ok(());
+    }
+
     if cli.no_ui {
         let report = headless_report(&paths, &config, db.as_ref())?;
         let json = serde_json::to_string_pretty(&report)?;
@@ -114,6 +128,7 @@ fn run() -> anyhow::Result<()> {
         screenshot: cli.screenshot.clone(),
         open_settings: cli.open_settings,
         open_diagnostics: cli.open_diagnostics,
+        auto_capture: cli.auto_capture,
     };
 
     let viewport = egui::ViewportBuilder::default()
@@ -324,6 +339,78 @@ fn headless_report(
         "data_dir": paths.config_dir.to_string_lossy(),
         "checks": checks,
     }))
+}
+
+fn capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    let monitors = CaptureEngine::list_monitors();
+    let mut engine = CaptureEngine::start(0, true, true)
+        .map_err(|error| anyhow::anyhow!("capture start: {error}"))?;
+    let started = std::time::Instant::now();
+    let mut frame = None;
+    while started.elapsed() < std::time::Duration::from_secs(5) {
+        frame = engine.latest_frame();
+        if frame.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Let the frame loop settle so the report shows a later sequence and the
+    // audio meters have enough samples.
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    let levels = engine.audio_levels();
+    let status = engine.status();
+    let frame = engine.latest_frame().or(frame);
+
+    if let (Some(path), Some(frame)) = (&cli.capture_save, frame.as_ref()) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        image::save_buffer(
+            path,
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            image::ColorType::Rgba8,
+        )?;
+    }
+
+    let frame_ok = frame
+        .as_ref()
+        .map(|frame| {
+            frame.width > 0
+                && frame.height > 0
+                && frame.rgba.len() == (frame.width * frame.height * 4) as usize
+        })
+        .unwrap_or(false);
+    let audio_ok = levels.mic_active || levels.system_active;
+    let status_ok = matches!(status, CaptureStatus::Running | CaptureStatus::Stalled);
+    let report = serde_json::json!({
+        "ok": frame_ok && audio_ok && status_ok,
+        "platform": std::env::consts::OS,
+        "monitors": monitors.iter().map(|m| serde_json::json!({
+            "index": m.index,
+            "name": m.name,
+            "width": m.width,
+            "height": m.height,
+            "primary": m.primary,
+        })).collect::<Vec<_>>(),
+        "status": format!("{status:?}"),
+        "frame": frame.as_ref().map(|frame| serde_json::json!({
+            "width": frame.width,
+            "height": frame.height,
+            "sequence": frame.sequence,
+            "bytes": frame.rgba.len(),
+        })),
+        "audio": {
+            "mic": levels.mic,
+            "system": levels.system,
+            "mic_active": levels.mic_active,
+            "system_active": levels.system_active,
+        },
+        "saved": cli.capture_save.as_ref().map(|path| path.display().to_string()),
+    });
+    engine.stop();
+    Ok(report)
 }
 
 fn diagnostics_text(paths: &AppPaths, config: &Config, db: Option<&Database>) -> String {

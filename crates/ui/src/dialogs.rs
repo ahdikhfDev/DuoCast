@@ -38,6 +38,16 @@ impl DiagnosticsState {
         report.push_str(&format!("os: {}\n", std::env::consts::OS));
         report.push_str(&format!("arch: {}\n", std::env::consts::ARCH));
         report.push_str("renderer: wgpu (eframe)\n");
+        #[cfg(windows)]
+        {
+            report.push_str("capture_backend: Windows Graphics Capture (WGC) / D3D11\n");
+            report.push_str("audio_backend: WASAPI shared mode + loopback\n");
+        }
+        #[cfg(not(windows))]
+        {
+            report.push_str("capture_backend: unsupported on this platform (Phase 8)\n");
+            report.push_str("audio_backend: unsupported on this platform (Phase 8)\n");
+        }
         report.push_str(&format!("config: {}\n", paths.config_file().display()));
         report.push_str(&format!("database: {}\n", paths.database_file().display()));
         report.push_str(&format!("logs: {}\n", paths.logs_dir().display()));
@@ -739,13 +749,19 @@ pub fn preview_window(app: &mut DuoCastApp, ctx: &egui::Context) {
             ui.columns(2, |columns| {
                 columns[0].label(theme::heading("Host · test pattern"));
                 columns[0].add_space(4.0);
-                preview::source_preview(&mut columns[0], 16.0 / 9.0, app.now, false);
+                preview::source_preview(
+                    &mut columns[0],
+                    16.0 / 9.0,
+                    app.now,
+                    false,
+                    app.capture_texture.as_ref(),
+                );
                 columns[0].add_space(4.0);
                 columns[0].label(theme::muted("1920×1080 · 60 fps · warna bars + tone 1 kHz"));
 
                 columns[1].label(theme::heading("Laptop · Agent"));
                 columns[1].add_space(4.0);
-                preview::source_preview(&mut columns[1], 16.0 / 9.0, app.now, true);
+                preview::source_preview(&mut columns[1], 16.0 / 9.0, app.now, true, None);
                 columns[1].add_space(4.0);
                 columns[1].label(theme::muted("Menunggu QUIC dan approval Host (Fase 4)."));
             });

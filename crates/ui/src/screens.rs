@@ -268,11 +268,20 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
             widgets::section_heading(ui, "Sumber");
             let host_index = app.scene.items.iter().position(|i| i.source_id == HOST_SOURCE_ID);
             let agent_index = app.scene.items.iter().position(|i| i.source_id != HOST_SOURCE_ID);
+            let host_subtitle = match app.capture.as_ref() {
+                Some(engine) => format!(
+                    "{} · {}×{}",
+                    engine.monitor().name,
+                    engine.monitor().width,
+                    engine.monitor().height
+                ),
+                None => "Test pattern · capture mati".to_owned(),
+            };
             if widgets::source_card(
                 ui,
                 "Layar PC",
-                "Test pattern · 1920×1080",
-                true,
+                &host_subtitle,
+                app.capture_active(),
                 app.canvas.selected == host_index,
                 theme::ACCENT,
                 SourceIcon::Screen,
@@ -296,6 +305,64 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                 app.canvas.selected = agent_index;
             }
 
+            ui.add_space(10.0);
+            widgets::section_heading(ui, "Capture layar");
+            if app.monitors.is_empty() {
+                ui.label(theme::muted("Capture layar Windows tersedia di build Windows."));
+            } else {
+                ui.add_enabled_ui(!app.capture_active(), |ui| {
+                    let selected = app
+                        .monitors
+                        .get(app.selected_monitor)
+                        .map(|monitor| format!("{} · {}×{}", monitor.name, monitor.width, monitor.height))
+                        .unwrap_or_else(|| "Tidak ada monitor".to_owned());
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("host_monitor")
+                            .selected_text(selected)
+                            .width(132.0)
+                            .show_ui(ui, |ui| {
+                                for monitor in &app.monitors {
+                                    ui.selectable_value(
+                                        &mut app.selected_monitor,
+                                        monitor.index,
+                                        format!("{} · {}×{}", monitor.name, monitor.width, monitor.height),
+                                    );
+                                }
+                            });
+                        if !app.capture_active()
+                            && ui
+                                .add(
+                                    egui::Button::new(theme::small("Mulai"))
+                                        .fill(theme::ACCENT)
+                                        .stroke(Stroke::new(1.0, theme::ACCENT)),
+                                )
+                                .clicked()
+                        {
+                            app.start_capture();
+                        }
+                    });
+                });
+                if app.capture_active() {
+                    if ui
+                        .add(
+                            egui::Button::new(theme::small("Hentikan capture"))
+                                .fill(theme::PANEL_2)
+                                .stroke(Stroke::new(1.0, theme::LIVE)),
+                        )
+                        .clicked()
+                    {
+                        app.stop_capture();
+                    }
+                    if app.capture_stalled {
+                        ui.label(
+                            egui::RichText::new("Frame tidak datang. Coba hentikan lalu mulai lagi.")
+                                .font(FontId::new(10.5, FontFamily::Proportional))
+                                .color(theme::WARNING),
+                        );
+                    }
+                }
+            }
+
             ui.add_space(14.0);
             widgets::section_heading(ui, "Pairing");
             egui::Frame::NONE
@@ -315,18 +382,6 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                     });
                 });
 
-            ui.add_space(14.0);
-            egui::Frame::NONE
-                .fill(theme::PANEL_2)
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.label(theme::heading("Tips"));
-                    ui.add_space(2.0);
-                    ui.label(theme::muted(
-                        "Drag sumber di kanvas untuk memindahkan. Tarik sudut kanan bawah untuk mengubah ukuran. Snap 8 px.",
-                    ));
-                });
         });
 }
 
@@ -346,12 +401,14 @@ pub fn host_right(app: &mut DuoCastApp, ui: &mut egui::Ui) {
             });
 
             let time = app.now as f32;
+            let live = app.capture_active();
+            let levels = app.audio_levels;
             let mut changed = false;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let mic_level = level(time, 0.0, 0.7);
-                let pc_level = level(time, 1.7, 0.55);
-                let laptop_level = level(time, 3.1, 0.0);
+                let mic_level = if live { levels.mic } else { level(time, 0.0, 0.7) };
+                let pc_level = if live { levels.system } else { level(time, 1.7, 0.55) };
+                let laptop_level = if live { 0.0 } else { level(time, 3.1, 0.0) };
                 changed |= widgets::mixer_channel(
                     ui,
                     "Mic",
@@ -380,7 +437,18 @@ pub fn host_right(app: &mut DuoCastApp, ui: &mut egui::Ui) {
             if changed {
                 app.mark_config_dirty();
             }
-            ui.label(theme::muted("Meter pratinjau memakai test tone 1 kHz."));
+            if live {
+                ui.label(theme::muted("Meter live WASAPI · laptop menunggu Agent."));
+                if !app.audio_levels.mic_active {
+                    ui.label(
+                        egui::RichText::new("Mikrofon belum aktif; izin atau perangkat mic tidak tersedia.")
+                            .font(FontId::new(10.5, FontFamily::Proportional))
+                            .color(theme::WARNING),
+                    );
+                }
+            } else {
+                ui.label(theme::muted("Meter pratinjau memakai test tone 1 kHz."));
+            }
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -581,6 +649,27 @@ pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
             if ui.checkbox(&mut safe, theme::muted("Safe area")).changed() {
                 app.canvas.safe_area = safe;
             }
+            if app.capture_active() {
+                if ui
+                    .add(
+                        egui::Button::new(theme::small("Stop capture"))
+                            .fill(theme::PANEL_2)
+                            .stroke(Stroke::new(1.0, theme::LIVE)),
+                    )
+                    .clicked()
+                {
+                    app.stop_capture();
+                }
+            } else if ui
+                .add(
+                    egui::Button::new(theme::small("Mulai capture"))
+                        .fill(theme::ACCENT_SOFT)
+                        .stroke(Stroke::new(1.0, theme::ACCENT)),
+                )
+                .clicked()
+            {
+                app.start_capture();
+            }
             ui.label(theme::muted("Zoom · Fit"));
         });
     });
@@ -593,7 +682,7 @@ pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
         }
         ui.add_space(6.0);
     }
-    if !app.preview_notice_dismissed {
+    if !app.preview_notice_dismissed && !app.capture_active() {
         egui::Frame::NONE
             .fill(Color32::from_rgb(0x14, 0x20, 0x36))
             .stroke(Stroke::new(1.0, theme::ACCENT_SOFT))
@@ -621,19 +710,53 @@ pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
         ui.add_space(6.0);
     }
 
-    let outcome = preview::program_canvas(ui, &mut app.scene, &mut app.canvas, app.now);
+    let capture = app.capture_frame_size.and_then(|(width, height)| {
+        app.capture_texture.as_ref().map(|texture| {
+            (
+                texture,
+                duocast_core::layout::Size::new(width as f32, height as f32),
+            )
+        })
+    });
+    let outcome = preview::program_canvas(ui, &mut app.scene, &mut app.canvas, app.now, capture);
     if outcome.commit {
         app.mark_scene_dirty();
     }
 
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        theme::chip(
-            ui,
-            "TEST PATTERN",
-            theme::SUCCESS,
-            Color32::from_rgb(0x12, 0x2A, 0x1F),
-        );
+        if app.capture_active() {
+            if app.capture_stalled {
+                theme::chip(
+                    ui,
+                    "CAPTURE STALLED",
+                    theme::WARNING,
+                    Color32::from_rgb(0x2A, 0x22, 0x13),
+                );
+            } else {
+                theme::chip(
+                    ui,
+                    "LIVE CAPTURE",
+                    theme::SUCCESS,
+                    Color32::from_rgb(0x12, 0x2A, 0x1F),
+                );
+            }
+            if let Some(engine) = app.capture.as_ref() {
+                ui.label(theme::muted(format!(
+                    "{} · {}×{}",
+                    engine.monitor().name,
+                    engine.monitor().width,
+                    engine.monitor().height
+                )));
+            }
+        } else {
+            theme::chip(
+                ui,
+                "TEST PATTERN",
+                theme::SUCCESS,
+                Color32::from_rgb(0x12, 0x2A, 0x1F),
+            );
+        }
         theme::chip(ui, "AGENT OFFLINE", theme::MUTED, theme::PANEL_2);
         if let Some(index) = app.canvas.selected
             && let Some(item) = app.scene.items.get(index)
@@ -687,8 +810,12 @@ pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                 ui.label(theme::muted("Pacing"));
                 ui.label(theme::mono(format!("{} fps", app.config.canvas.fps)));
                 widgets::separator_vertical(ui);
-                ui.label(theme::muted("Encoder"));
-                ui.label(theme::mono(app.config.encoder.preference.to_uppercase()));
+                ui.label(theme::muted("Source"));
+                ui.label(theme::mono(if app.capture_active() {
+                    "WGC · live"
+                } else {
+                    "test pattern"
+                }));
                 widgets::separator_vertical(ui);
                 ui.label(theme::muted("Bitrate"));
                 ui.label(theme::mono(format_kbps(app.config.canvas.bitrate_kbps)));
@@ -741,10 +868,28 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     widgets::section_heading(ui, "Sumber layar");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        theme::chip(ui, "TEST PATTERN", theme::SUCCESS, Color32::from_rgb(0x12, 0x2A, 0x1F));
+                        if app.capture_active() {
+                            theme::chip(
+                                ui,
+                                "LIVE CAPTURE",
+                                theme::SUCCESS,
+                                Color32::from_rgb(0x12, 0x2A, 0x1F),
+                            );
+                        } else {
+                            theme::chip(
+                                ui,
+                                "TEST PATTERN",
+                                theme::SUCCESS,
+                                Color32::from_rgb(0x12, 0x2A, 0x1F),
+                            );
+                        }
                     });
                 });
-                preview::source_preview(ui, 16.0 / 9.0, app.now, false);
+                let aspect = app
+                    .capture_frame_size
+                    .map(|(width, height)| width as f32 / height as f32)
+                    .unwrap_or(16.0 / 9.0);
+                preview::source_preview(ui, aspect, app.now, false, app.capture_texture.as_ref());
             });
 
         columns[0].add_space(8.0);
@@ -756,16 +901,40 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
             .show(&mut columns[0], |ui| {
                 ui.horizontal(|ui| {
                     ui.label(theme::muted("Monitor"));
-                    let monitor = if app.agent.monitor == 0 { "Monitor utama" } else { "Monitor 2" };
-                    egui::ComboBox::from_id_salt("agent_monitor")
-                        .selected_text(monitor)
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut app.agent.monitor, 0, "Monitor utama");
-                            ui.selectable_value(&mut app.agent.monitor, 1, "Monitor 2");
-                        });
+                    ui.add_enabled_ui(!app.capture_active(), |ui| {
+                        let selected = app
+                            .monitors
+                            .get(app.selected_monitor)
+                            .map(|monitor| monitor.name.clone())
+                            .unwrap_or_else(|| "Tidak ada monitor".to_owned());
+                        egui::ComboBox::from_id_salt("agent_monitor")
+                            .selected_text(selected)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for monitor in &app.monitors {
+                                    ui.selectable_value(
+                                        &mut app.selected_monitor,
+                                        monitor.index,
+                                        monitor.name.clone(),
+                                    );
+                                }
+                            });
+                    });
                 });
-                ui.label(theme::muted("Window capture menyusul di Fase 2."));
+                if app.monitors.is_empty() {
+                    ui.label(theme::muted("Capture layar Windows tersedia di build Windows."));
+                } else if app.capture_active() {
+                    if ui.add(theme::ghost_button("Hentikan capture")).clicked() {
+                        app.stop_capture();
+                    }
+                } else if ui.add(theme::accent_button("Mulai capture layar")).clicked() {
+                    app.start_capture();
+                }
+                if app.capture_active() {
+                    ui.label(theme::muted(
+                        "Indikator merah aktif. Di Fase 4 media baru dikirim setelah Host menyetujui.",
+                    ));
+                }
                 ui.add_space(8.0);
                 egui::Frame::NONE
                     .fill(theme::PANEL_2)
@@ -773,12 +942,26 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            theme::status_dot(ui, theme::LIVE, 7.0);
-                            ui.label(theme::body("Indikator capture"));
+                            theme::status_dot(
+                                ui,
+                                if app.capture_active() {
+                                    theme::LIVE
+                                } else {
+                                    theme::MUTED
+                                },
+                                7.0,
+                            );
+                            ui.label(theme::body(if app.capture_active() {
+                                "Layar sedang ditangkap"
+                            } else {
+                                "Indikator capture"
+                            }));
                         });
-                        ui.label(theme::muted(
-                            "Indikator merah dan tray muncul selama capture aktif. Agent tidak mengirim layar sebelum Host menyetujui.",
-                        ));
+                        ui.label(theme::muted(if app.capture_active() {
+                            "Capture aktif secara lokal. Host tetap harus menyetujui sebelum media dikirim di Fase 4."
+                        } else {
+                            "Indikator merah dan tray muncul selama capture aktif. Agent tidak mengirim layar sebelum Host menyetujui."
+                        }));
                     });
             });
 

@@ -46,6 +46,7 @@ pub fn program_canvas(
     scene: &mut Scene,
     state: &mut CanvasState,
     time: f64,
+    capture: Option<(&egui::TextureHandle, Size)>,
 ) -> CanvasOutcome {
     let avail = ui.available_size();
     let max_w = avail.x.max(320.0);
@@ -69,7 +70,14 @@ pub fn program_canvas(
         // Source items, in z-order.
         for (index, item) in scene.items.iter().enumerate() {
             let item_rect = map_rect(canvas_rect, scene.canvas, item.rect());
-            let fit = fit_rect(Size::new(16.0, 9.0), item.rect(), item.fit, item.crop);
+            let source_size = if item.source_id == HOST_SOURCE_ID {
+                capture
+                    .map(|(_, size)| size)
+                    .unwrap_or(Size::new(16.0, 9.0))
+            } else {
+                Size::new(16.0, 9.0)
+            };
+            let fit = fit_rect(source_size, item.rect(), item.fit, item.crop);
             let fitted = map_rect(canvas_rect, scene.canvas, fit.rect);
             let clipped = fitted.intersect(item_rect).intersect(canvas_rect);
             if clipped.width() <= 1.0 || clipped.height() <= 1.0 {
@@ -77,7 +85,16 @@ pub fn program_canvas(
             }
             let painter = p.with_clip_rect(clipped);
             if item.source_id == HOST_SOURCE_ID {
-                paint_test_pattern(&painter, clipped, time, true);
+                if let Some((texture, _)) = capture {
+                    painter.image(
+                        texture.id(),
+                        clipped,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    paint_test_pattern(&painter, clipped, time, true);
+                }
             } else if item.source_id == AGENT_SOURCE_ID {
                 paint_agent_placeholder(&painter, clipped);
             } else {
@@ -115,7 +132,11 @@ pub fn program_canvas(
 
             // Small source label, drawn last so it sits above the video.
             let label = if item.source_id == HOST_SOURCE_ID {
-                "HOST · TEST PATTERN"
+                if capture.is_some() {
+                    "HOST · LIVE CAPTURE"
+                } else {
+                    "HOST · TEST PATTERN"
+                }
             } else {
                 "LAPTOP · OFFLINE"
             };
@@ -478,13 +499,26 @@ fn to_canvas(pos: Pos2, canvas_screen: Rect, canvas: CanvasSize) -> duocast_core
 
 /// Draw a source preview as its own card, used by the Agent share screen and the
 /// Preview dialog.
-pub fn source_preview(ui: &mut Ui, aspect: f32, time: f64, remote: bool) -> Rect {
+pub fn source_preview(
+    ui: &mut Ui,
+    aspect: f32,
+    time: f64,
+    remote: bool,
+    capture: Option<&egui::TextureHandle>,
+) -> Rect {
     let width = ui.available_width();
     let height = width / aspect.max(0.1);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(6), Color32::BLACK);
-    if remote {
+    if let Some(texture) = capture {
+        p.image(
+            texture.id(),
+            rect.shrink(1.0),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else if remote {
         paint_agent_placeholder(p, rect.shrink(1.0));
     } else {
         paint_test_pattern(p, rect.shrink(1.0), time, true);

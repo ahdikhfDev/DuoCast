@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "apps/duocast",
     "apps/relay",
+    "crates/capture",
     "crates/core",
     "crates/protocol",
     "crates/storage",
@@ -16,6 +17,7 @@ rust-version = "1.95"
 license = "LicenseRef-Proprietary"
 
 [workspace.dependencies]
+duocast-capture = { path = "crates/capture" }
 duocast-core = { path = "crates/core" }
 duocast-protocol = { path = "crates/protocol" }
 duocast-storage = { path = "crates/storage" }

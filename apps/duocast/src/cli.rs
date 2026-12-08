@@ -61,6 +61,18 @@ pub struct Cli {
     /// Development helper: open the diagnostics dialog on launch.
     #[arg(long, hide = true)]
     pub open_diagnostics: bool,
+
+    /// Phase 2 acceptance check: capture the primary monitor for a few seconds.
+    #[arg(long)]
+    pub capture_test: bool,
+
+    /// Save a captured frame to a PNG while running --capture-test.
+    #[arg(long, value_name = "PNG")]
+    pub capture_save: Option<PathBuf>,
+
+    /// Development helper: start screen capture on launch (used for UI screenshots).
+    #[arg(long, hide = true)]
+    pub auto_capture: bool,
 }
 
 impl Cli {

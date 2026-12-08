@@ -1,10 +1,10 @@
 # DuoCast — Implementation Status
 
-**Baseline:** Phase 0–1 (2026-12-09)
+**Baseline:** Phase 0–2 (2026-12-09)
 **Build verified:** Windows 11 x86_64, Rust 1.100.1, GNU/MinGW local toolchain
-**Scope:** foundation only. No screen capture, transport, codec or RTMP output is implemented yet.
+**Scope:** Windows screen/audio capture, live preview and live meters. Transport, codecs and RTMP output are still future phases.
 
-This report follows `16-IMPLEMENTATION-ROADMAP.md` and the Definition of Done in `17-ACCEPTANCE-CRITERIA.md`. It is intentionally conservative: a capability is listed as done only when there is a reproducible command or a captured window.
+This report follows `16-IMPLEMENTATION-ROADMAP.md` and the Definition of Done in `17-ACCEPTANCE-CRITERIA.md`. It is deliberately conservative: a capability is listed as done only when there is a reproducible command or a captured window.
 
 ## Phase 0 — Repository safety
 
@@ -12,7 +12,7 @@ This report follows `16-IMPLEMENTATION-ROADMAP.md` and the Definition of Done in
 |---|---|---|
 | Planning docs preserved under `docs/` | Done | 18 Markdown files imported unchanged from the attached baseline |
 | `.gitignore`, `rust-toolchain.toml`, workspace Cargo | Done | `Cargo.toml`, `.gitignore` |
-| Workspace crates and binaries | Done | `apps/duocast`, `apps/relay`, `crates/{core,protocol,storage,ui}` |
+| Workspace crates and binaries | Done | `apps/duocast`, `apps/relay`, `crates/{capture,core,protocol,storage,ui}` |
 | CI skeleton | Done (not yet executed on GitHub) | `.github/workflows/ci.yml` |
 | Baseline tag | Done | annotated tag `baseline` on the docs import commit |
 | `cargo check --workspace` | Done | clean check; warnings fixed |
@@ -37,6 +37,44 @@ This report follows `16-IMPLEMENTATION-ROADMAP.md` and the Definition of Done in
 | Headless checks for CI | Done | `cargo run -p duocast -- --no-ui`; all checks `ok: true` |
 | Scene/layout foundation | Done (UI preview only) | five presets, contain/cover/crop maths, drag/resize/snap; no wgpu compositor yet |
 
+## Phase 2 — Windows capture + local preview
+
+| DoD item | Status | Evidence |
+|---|---|---|
+| WGC monitor capture | **Done** | `--capture-test` captures `DISPLAY1` 1920×1080 (physical pixels after DPI-awareness) |
+| WGC window capture | Not implemented | Monitor path is proven; a window picker is the next Phase 2 follow-up |
+| D3D11 frame path | **Done** | WGC surface → `ID3D11Texture2D` → staging texture → BGRA→RGBA |
+| Live preview in canvas | **Done** | [Host live screenshot](screenshots/host-live.png); program canvas label becomes `HOST · LIVE CAPTURE` |
+| WASAPI microphone | **Done** | Default capture endpoint; meter active; level was 0.0 in the silent test environment |
+| WASAPI system loopback | **Done** | Default render endpoint with `AUDCLNT_STREAMFLAGS_LOOPBACK`; observed system meter ≈ 0.92–1.0 during playback |
+| Audio meters use real levels | **Done** | Mixer switches from test tone to `Meter live WASAPI` while capture is active |
+| Consent before capture | **Done** | Capture only starts from `Mulai capture`; `--auto-capture` is a hidden dev flag |
+| Stop/restart without crash | **Done** | Header and source-panel stop controls; engine joins video/audio threads; stop tested via CLI |
+| Permission/error UI | Partial | Stalled/error status is surfaced; forced OS permission revocation was not yet reproduced |
+| DXGI fallback | Not implemented | WGC requirement is Windows 10 1903+; fallback is a Phase 2 follow-up |
+| Window picker | Not implemented | UI lists monitors only; window selection is Phase 2 follow-up |
+| 60 fps preview under motion | Partial | Static desktop produced ~18 WGC frames/s; a full-screen Tk animation with a 16 ms frame throttle produced ~40 frames/s. Each staging copy measured 2–4 ms. A real game/video benchmark is still needed before claiming 60 fps |
+
+### Capture test evidence
+
+```bash
+cargo run -p duocast -- --capture-test --capture-save ./tmp/capture.png
+```
+
+Observed report (Windows 11, 1920×1080 display):
+
+```json
+{
+  "ok": true,
+  "status": "Running",
+  "monitors": [{"name":"DISPLAY1","width":1920,"height":1080,"primary":true}],
+  "frame": {"width":960,"height":540,"bytes":2073600,"sequence":44},
+  "audio": {"mic":0.0,"system":0.95,"mic_active":true,"system_active":true}
+}
+```
+
+The saved frame is [capture-frame.png](screenshots/capture-frame.png). The UI screenshot with live capture and moving meters is [host-live.png](screenshots/host-live.png).
+
 ### Verification commands
 
 ```bash
@@ -44,6 +82,7 @@ cargo +stable-x86_64-pc-windows-gnu fmt --all -- --check
 cargo +stable-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings
 cargo +stable-x86_64-pc-windows-gnu test --workspace
 cargo +stable-x86_64-pc-windows-gnu run -p duocast -- --no-ui --data-dir ./tmp/duocast-check
+cargo +stable-x86_64-pc-windows-gnu run -p duocast -- --capture-test
 ```
 
 On this machine the GNU toolchain override is required because `rust-toolchain.toml` resolves `stable` to the host MSVC toolchain and Visual Studio Build Tools are absent. CI uses MSVC.
@@ -51,18 +90,20 @@ On this machine the GNU toolchain override is required because `rust-toolchain.t
 ### Test result at baseline
 
 ```text
-duocast        3 passed
-duocast-core   56 passed
+duocast          3 passed
+duocast-capture  4 passed
+duocast-core    56 passed
 duocast-protocol 30 passed
 duocast-storage 11 passed
-total          100 passed, 0 failed
+total           104 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
 
-### UI screenshots (self-captured, 125% DPI window)
+### UI screenshots (self-captured)
 
-- [Host studio](screenshots/host.png)
+- [Host studio with live capture](screenshots/host-live.png)
+- [Captured frame (PNG evidence)](screenshots/capture-frame.png)
 - [Agent share](screenshots/agent.png)
 - [Role picker](screenshots/role-select.png)
 - [Settings](screenshots/settings.png)
@@ -72,32 +113,32 @@ total          100 passed, 0 failed
 
 | Area | State | Owner phase |
 |---|---|---|
-| Windows WGC/DXGI capture, WASAPI loopback | Not started | Phase 2 |
 | macOS ScreenCaptureKit / Linux PipeWire/X11 | Not started | Phase 8 |
-| wgpu render graph / program texture | Not started (egui vector preview only) | Phase 3 |
+| wgpu render graph / program texture | Not started (egui vector preview + captured texture) | Phase 3 |
+| Full-resolution GPU capture path | Not started; preview uses staging readback at 960×540 | Phase 3 |
 | QUIC server/client, mDNS, pairing approval | Not started | Phase 4 |
-| Opus transport, jitter buffer, clock sync, mixer DSP | UI scaffolding only | Phase 5 |
+| Opus transport, jitter buffer, clock sync, mixer DSP | Capture levels only; no encoded media or mix | Phase 5 |
 | H.264/AAC encode, RTMP fan-out, recording | UI scaffolding only | Phase 6 |
 | Relay rooms / forwarding | Skeleton refuses to run; health-check only | Phase 7 |
 | Installers, signing, notarization, auto-update | Not started | Phase 9 |
 
-The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phase 6; **Sambung ke Host** explains that pairing/transport are Phase 4. The test pattern is a deterministic preview source, not a capture claim.
+The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phase 6; **Sambung ke Host** explains that pairing/transport are Phase 4. The test pattern remains the deterministic fallback when capture is off.
 
 ## Risks / decisions to revisit
 
-1. **egui 0.38 API** — panels now render inside the root `Ui`; the shell was adapted and visually verified, but future egui upgrades may touch layout APIs.
-2. **MSVC vs GNU** — local builds use MinGW because no Visual Studio C++ tools are installed. The product target remains MSVC in CI; a CI run is required before calling the build portable.
-3. **FFmpeg licensing** — no FFmpeg is linked yet. The planned LGPL-only build, hardware encoders and OpenH264 fallback still need legal and distribution review (docs `01`, `15`).
-4. **Keychain runtime** — the `keyring` wrapper compiles and validation is covered; Windows Credential Manager behavior was not exercised with a real stream key in automated tests to avoid writing to the developer's keychain.
-5. **DPI/window size** — the shell was captured at 1100×660 logical on a 125%-scaled 1440×900 display. The planned 1280×800 layout and 1024×700 minimum still need a dedicated layout test on 1080p/100%.
-6. **UI preview vs compositor** — the canvas uses egui vector drawing for Phase 1. It must be replaced by the wgpu program texture in Phase 3 before any quality/latency claim.
+1. **Frame rate** — WGC is update-driven. A static desktop produced ~18 frames/s; a synthetic full-screen animation with a 16 ms throttle produced ~40 frames/s. Staging copy takes 2–4 ms. Do not claim 1080p60 capture until a real game/video benchmark is recorded.
+2. **Staging readback** — the preview is downscaled to 960×540 and copied through a staging texture. Phase 3 must share the program texture with wgpu/encoder to avoid CPU readback.
+3. **DPI awareness** — the CLI now sets per-monitor DPI awareness before enumerating monitors; the eframe process is already aware. Verify mixed-DPI multi-monitor behavior later.
+4. **Permission revocation** — a stalled stream is surfaced, but forcing Windows capture permission revocation and monitor hotplug needs a manual test.
+5. **Audio format** — the meter parser handles 16/24-bit PCM and 32-bit float mix formats. WASAPI mix format is normally float; unusual devices still need testing.
+6. **MSVC vs GNU** — local builds use MinGW because no Visual Studio C++ tools are installed. CI must prove the MSVC build before calling the build portable.
+7. **FFmpeg licensing** — no FFmpeg is linked yet. The planned LGPL-only build, hardware encoders and OpenH264 fallback still need legal and distribution review (docs `01`, `15`).
+8. **Keychain runtime** — wrapper validation is covered; Windows Credential Manager was not exercised with a real stream key in automated tests.
 
-## Next phase — Phase 2 (suggested)
+## Next phase — Phase 3 (suggested)
 
-1. Windows Graphics Capture for monitor/window + DXGI fallback.
-2. WASAPI mic + system loopback, device hotplug.
-3. Frame pool + timestamps; show real capture in the existing canvas.
-4. Permission/error banners wired to the existing error catalogue.
-5. Add capture integration tests with a synthetic surface and keep the test-pattern path for CI.
-
-**Do not** mark Phase 2 complete without a real Windows capture test, audio meter movement and a permission-revocation test on this machine.
+1. Replace staging readback with a wgpu program texture; composite captured textures on the GPU.
+2. Program canvas at 1920×1080/60 fps, preview zero-copy where possible.
+3. Add dynamic-content capture benchmark (game/video) to prove frame rate and GPU budget.
+4. Add monitor hotplug/source-lost recovery while the output stays alive.
+5. Keep the test-pattern and WASAPI paths for deterministic CI.

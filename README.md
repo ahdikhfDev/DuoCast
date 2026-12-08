@@ -4,32 +4,37 @@
 
 **Dua layar. Satu studio.** A native Rust desktop app that captures a PC and a laptop, composes them on one 1920×1080 canvas, mixes their audio, and streams to up to three RTMP destinations from a single encode.
 
-> Status: **Phase 0–1 foundation.** The native UI, test pattern, scene model, protocol/crypto, local storage and settings are implemented and tested. Real screen capture, QUIC transport, codecs and RTMP output are the next phases and are clearly labelled inside the app. See [implementation status](docs/IMPLEMENTATION-STATUS.md).
+> Status: **Phase 0–2 foundation.** The native UI, Windows screen capture, WASAPI mic/loopback meters, scene model, protocol/crypto, local storage and settings are implemented and tested. QUIC transport, codecs and RTMP output are the next phases and are clearly labelled inside the app. See [implementation status](docs/IMPLEMENTATION-STATUS.md).
 
-![DuoCast Host studio](docs/screenshots/host.png)
+![DuoCast Host studio with live screen capture](docs/screenshots/host-live.png)
 
 ## What works today
 
 - **Native desktop shell** — Rust 2024, `egui` + `eframe` + `wgpu`, Indonesian UI, bundled Inter + JetBrains Mono, dark studio theme from the planning docs.
-- **Host studio** — scene presets (side-by-side, PiP, focus host/laptop, stack), program canvas, drag/resize with 8 px snap, safe-area guides, keyboard shortcuts, audio mixer with gain/mute/limiter and animated test-tone meters, output management, recording settings and a live status strip.
-- **Agent share shell** — source preview, monitor selector, system/mic audio toggles, pairing code entry, relay address and capture-consent indicator.
+- **Windows screen capture** — Windows Graphics Capture (WGC) for a monitor, D3D11 staging path, cursor capture, DPI-aware monitor sizes and a live preview on the program canvas. Capture starts only after the user presses **Mulai capture**.
+- **Live system audio meters** — WASAPI microphone + default-render loopback, peak meters mapped to a −60…0 dB scale. The lab capture showed the system meter moving while audio played.
+- **Host studio** — scene presets (side-by-side, PiP, focus host/laptop, stack), program canvas, drag/resize with 8 px snap, safe-area guides, keyboard shortcuts, audio mixer with gain/mute/limiter, output management, recording settings and a live status strip.
+- **Agent share shell** — source preview, monitor selector, system/mic audio toggles, capture consent state, pairing code entry, relay address and a red capture indicator.
 - **Pairing-ready protocol** — control messages v1 (MessagePack + `u32` framing), X25519 → HKDF → ChaCha20-Poly1305, six-character SAS, media headers for H.264/Opus, AEAD framing and a 1024-packet replay window.
 - **Local-first storage** — SQLite schema + migrations, profiles/scenes/destinations, session history and settings. Stream keys go to the OS keychain only, never SQLite/TOML/logs.
 - **Deterministic test source** — SMPTE-style bars, moving box, A/V sync flash, timecode and a 1 kHz beep every second, all generated in code.
 - **Operational hygiene** — config repair with backup, atomic saves, single-instance lock, rolling JSON logs, redacted diagnostics, `--no-ui` headless checks and a development screenshot flag.
-- **Quality gates** — 100 unit/property tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
+- **Quality gates** — 104 unit/property tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
 
 ![Role picker](docs/screenshots/role-select.png)
 
 ## Not implemented yet
 
-These are intentional Phase 2+ items, not hidden stubs:
+These are intentional Phase 3+ items, not hidden stubs:
 
-- Screen/window capture and system-audio loopback (Windows WGC/WASAPI, macOS ScreenCaptureKit, Linux PipeWire/X11).
+- macOS ScreenCaptureKit and Linux PipeWire/X11 capture.
+- wgpu program texture/compositor and a full-resolution zero-copy capture path.
 - QUIC transport, mDNS discovery, relay server and reconnection.
 - H.264/Opus encode/decode, jitter buffer and A/V clock sync.
 - RTMP muxing, fan-out, recording and connection tests.
 - macOS/Linux runtime verification, installers, code signing and auto-update.
+
+Windows preview currently uses a 960×540 staging readback. WGC is update-driven; the lab measured ~40 fps with a synthetic full-screen animation at a 16 ms throttle, so 60 fps is not yet claimed. A real game/video benchmark is part of the next phase.
 
 The **Go Live** and **Sambung ke Host** buttons explain which phase owns the missing behavior. No media is sent anywhere in this build.
 
@@ -45,6 +50,9 @@ cargo run -p duocast -- --mode agent --code 123456
 
 # Headless foundation checks (CI/support; no window)
 cargo run -p duocast -- --no-ui --data-dir ./tmp/duocast-check
+
+# Phase 2 capture check: primary monitor + WASAPI levels for ~2 seconds
+cargo run -p duocast -- --capture-test --capture-save ./tmp/capture.png
 
 # Redacted diagnostics
 cargo run -p duocast -- --diagnostics
@@ -70,6 +78,7 @@ apps/
   duocast/          native binary, CLI, logging, single-instance lock
   relay/            relay skeleton (Phase 7)
 crates/
+  capture/          Windows WGC/D3D11 capture + WASAPI mic/loopback meters
   core/             config, paths, layout maths, scene model, stats, test pattern
   protocol/         control messages, crypto, media framing, replay window
   storage/          SQLite migrations/queries + OS keychain wrapper
@@ -78,7 +87,7 @@ docs/               planning baseline + implementation status
 assets/             DuoCast icon, bundled fonts and licenses
 ```
 
-The design follows the planning set's separation: capture → compose → one encode → RTMP fan-out. The UI never invents a live state; phases are surfaced in the interface and in [IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
+The design follows the planning set's separation: capture → compose → one encode → RTMP fan-out. Windows capture currently feeds the preview through a CPU staging path; the wgpu compositor will replace that in Phase 3. The UI never invents a live state; phases are surfaced in the interface and in [IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
 
 ## Documentation
 
