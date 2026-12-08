@@ -33,6 +33,7 @@ use duocast_protocol::{
     media::{VideoFlags, VideoFrame, VideoHeader},
 };
 use duocast_storage::Database;
+use duocast_transport::{AgentSession, AutoApprover, HostRoom, HostServer, JoinRoom};
 use duocast_ui::{Bootstrap, DuoCastApp, Screen};
 
 use crate::cli::{Cli, ModeArg};
@@ -87,6 +88,19 @@ fn run() -> anyhow::Result<()> {
             println!("Diagnostik ditulis ke {}", path.display());
         } else {
             println!("{report}");
+        }
+        return Ok(());
+    }
+
+    if cli.transport_test {
+        let report = transport_test()?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("transport test gagal: pairing atau frame tidak valid");
         }
         return Ok(());
     }
@@ -325,6 +339,7 @@ fn headless_report(
         device_name: "headless".into(),
         platform: std::env::consts::OS.into(),
         pubkey: "test".into(),
+        pair_code: "123456".into(),
     };
     let encoded = encode_frame(&hello)?;
     let decoded = decode_frame(&encoded)?;
@@ -464,6 +479,67 @@ fn capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
 /// wgpu imports it as a Vulkan texture, the compositor draws it, and the
 /// resulting program texture is read back. This avoids the UI feedback loop
 /// that a self-capture screenshot produces.
+/// End-to-end QUIC check: Host + Agent in one process, pairing approval,
+/// encrypted control and one encrypted video frame.
+fn transport_test() -> anyhow::Result<serde_json::Value> {
+    use std::sync::Arc;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let room = HostRoom {
+            room_id: "R7K2M9QX4A1B".into(),
+            pair_code: "123456".into(),
+            host_name: "Studio-PC".into(),
+        };
+        let join = JoinRoom {
+            room_id: room.room_id.clone(),
+            pair_code: room.pair_code.clone(),
+        };
+        let server = HostServer::bind(
+            "127.0.0.1:0".parse()?,
+            room.clone(),
+            Arc::new(AutoApprover { approved: true }),
+        )?;
+        let addr = server.local_addr()?;
+        let started = Instant::now();
+        let (mut host, mut agent) = tokio::try_join!(
+            server.accept(),
+            AgentSession::connect(addr, join, "Laptop-Test", "windows")
+        )?;
+        let sas_match = host.sas() == agent.sas();
+
+        let payload = vec![0x5A; 4096];
+        let frame_id = agent
+            .send_video(VideoFlags::keyframe(), 960, 540, 1_000, &payload)
+            .await?;
+        let (header, received) = host.recv_video().await?;
+        let bytes_match = received == payload;
+
+        agent.send_control(&ControlMessage::Ping { t0: 7 }).await?;
+        let ping = host.recv_control().await?;
+        let control_ok = matches!(ping, ControlMessage::Ping { t0: 7 });
+
+        server.close();
+        Ok(serde_json::json!({
+            "ok": sas_match && bytes_match && control_ok,
+            "listen": addr.to_string(),
+            "sas": host.sas(),
+            "sas_match": sas_match,
+            "frame_id": frame_id,
+            "width": header.width,
+            "height": header.height,
+            "keyframe": header.flags.is_keyframe(),
+            "bytes": received.len(),
+            "bytes_match": bytes_match,
+            "control_ok": control_ok,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        }))
+    })
+}
+
 fn shared_capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     const WIDTH: u32 = 1920;
     const HEIGHT: u32 = 1080;

@@ -4,7 +4,7 @@
 
 **Dua layar. Satu studio.** A native Rust desktop app that captures a PC and a laptop, composes them on one 1920×1080 canvas, mixes their audio, and streams to up to three RTMP destinations from a single encode.
 
-> Status: **Phase 0–3 foundation.** The native UI, Windows screen capture, WASAPI mic/loopback meters, GPU compositor/program texture, scene model, protocol/crypto, local storage and settings are implemented and tested. QUIC transport, codecs and RTMP output are the next phases and are clearly labelled inside the app. See [implementation status](docs/IMPLEMENTATION-STATUS.md).
+> Status: **Phase 0–3 complete, Phase 4 transport core.** The native UI, Windows screen capture, WASAPI mic/loopback meters, GPU compositor/program texture, scene model, protocol/crypto, local storage and settings are implemented and tested. QUIC pairing, encrypted control and encrypted video framing now work on loopback; UI wiring, H.264, mDNS, reconnect and RTMP output are the next steps. See [implementation status](docs/IMPLEMENTATION-STATUS.md).
 
 ![DuoCast Host studio with live screen capture](docs/screenshots/host-live.png)
 
@@ -18,10 +18,11 @@
 - **Host studio** — scene presets (side-by-side, PiP, focus host/laptop, stack), program canvas, drag/resize with 8 px snap, safe-area guides, keyboard shortcuts, audio mixer with gain/mute/limiter, output management, recording settings and a live status strip.
 - **Agent share shell** — source preview, monitor selector, system/mic audio toggles, capture consent state, pairing code entry, relay address and a red capture indicator.
 - **Pairing-ready protocol** — control messages v1 (MessagePack + `u32` framing), X25519 → HKDF → ChaCha20-Poly1305, six-character SAS, media headers for H.264/Opus, AEAD framing and a 1024-packet replay window.
+- **QUIC transport core** — `quinn` + TLS 1.3 with ALPN `duocast/1`, room/pair-code gate, Host approval callback, encrypted control channel and one encrypted uni stream per video frame. `--transport-test` pairs Host and Agent over real UDP loopback and verifies SAS, control and a 4 KiB frame.
 - **Local-first storage** — SQLite schema + migrations, profiles/scenes/destinations, session history and settings. Stream keys go to the OS keychain only, never SQLite/TOML/logs.
 - **Deterministic test source** — SMPTE-style bars, moving box, A/V sync flash, timecode and a 1 kHz beep every second, all generated in code.
 - **Operational hygiene** — config repair with backup, atomic saves, single-instance lock, rolling JSON logs, redacted diagnostics, `--no-ui` headless checks and a development screenshot flag.
-- **Quality gates** — 112 unit/property/GPU tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
+- **Quality gates** — 116 unit/property/GPU/QUIC tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
 
 ![Role picker](docs/screenshots/role-select.png)
 
@@ -31,7 +32,8 @@ These are intentional Phase 3+ items, not hidden stubs:
 
 - macOS ScreenCaptureKit and Linux PipeWire/X11 capture.
 - Shared-texture import on DX12/non-Vulkan backends; those machines currently use the 960×540 CPU fallback.
-- QUIC transport, mDNS discovery, relay server and reconnection.
+- Host/Agent UI wiring for QUIC pairing, mDNS discovery, reconnect/keyframe loop and the relay server.
+- H.264 encode/decode; the QUIC frame envelope is ready but still carries a test payload.
 - H.264/Opus encode/decode, jitter buffer and A/V clock sync.
 - RTMP muxing, fan-out, recording and connection tests.
 - macOS/Linux runtime verification, installers, code signing and auto-update.
@@ -58,6 +60,9 @@ cargo run -p duocast -- --capture-test --capture-save ./tmp/capture.png
 
 # Phase 3 zero-copy check: shared D3D11 → wgpu, composited readback
 cargo run -p duocast -- --shared-capture-test --shared-capture-save ./tmp/shared-frame.png
+
+# Phase 4 transport check: Host + Agent over QUIC loopback
+cargo run -p duocast -- --transport-test
 
 # Redacted diagnostics
 cargo run -p duocast -- --diagnostics
@@ -87,13 +92,14 @@ crates/
   compositor/       wgpu program-texture compositor, fit/crop/rotation, GPU tests
   core/             config, paths, layout maths, scene model, stats, test pattern
   protocol/         control messages, crypto, media framing, replay window
+  transport/        QUIC pairing/session, TLS, encrypted control + video streams
   storage/          SQLite migrations/queries + OS keychain wrapper
   ui/               egui shell, theme, studio/agent screens, dialogs
 docs/               planning baseline + implementation status
 assets/             DuoCast icon, bundled fonts and licenses
 ```
 
-The design follows the planning set's separation: capture → compose → one encode → RTMP fan-out. On Windows/Vulkan, WGC frames stay on the GPU and feed the compositor through a shared-texture ring; when the backend or adapter cannot import them, the app falls back to one 960×540 upload per frame. The GPU then composes the 1920×1080 program texture that the preview reads. The UI never invents a live state; phases are surfaced in the interface and in [IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
+The design follows the planning set's separation: capture → compose → one encode → RTMP fan-out. On Windows/Vulkan, WGC frames stay on the GPU and feed the compositor through a shared-texture ring; when the backend or adapter cannot import them, the app falls back to one 960×540 upload per frame. The GPU then composes the 1920×1080 program texture that the preview reads. The Phase 4 transport core already pairs two peers, derives the E2E keys and moves encrypted control/video frames over QUIC; the UI, codec and discovery layers are the remaining work. The UI never invents a live state; phases are surfaced in the interface and in [IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
 
 ## Documentation
 

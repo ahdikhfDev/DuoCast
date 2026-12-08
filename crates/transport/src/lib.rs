@@ -1,0 +1,838 @@
+//! QUIC transport, pairing and encrypted session for DuoCast.
+//!
+//! This is the Phase 4 transport core:
+//! - one QUIC connection per session (`quinn`, TLS 1.3, ALPN `duocast/1`);
+//! - a six-digit room code gate before the Host approval;
+//! - X25519 → HKDF → ChaCha20-Poly1305 for control and media;
+//! - encrypted control messages and one uni stream per video frame.
+//!
+//! The video payload is currently a test payload. H.264 encoding/decoding and
+//! the UI wiring are the next Phase 4 tasks; the framing and encryption are
+//! already the final protocol shape.
+//!
+//! TLS uses a self-signed certificate and the client accepts it because the
+//! session is authenticated end-to-end by the SAS derived from both X25519
+//! keys. Pinning the TLS certificate is a separate hardening step.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use duocast_protocol::control::{ControlMessage, decode_frame, encode_frame};
+use duocast_protocol::crypto::{CipherState, Direction, KeyPair, SessionCipher, SessionKeys};
+use duocast_protocol::media::{
+    MAX_VIDEO_PAYLOAD, NONCE_LEN, TAG_LEN, VIDEO_HEADER_LEN, VideoFlags, VideoFrame, VideoHeader,
+};
+use duocast_protocol::{MAX_CONTROL_MESSAGE, PROTOCOL_VERSION, ReplayWindow};
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::rustls;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::time::timeout;
+use tracing::{info, warn};
+
+pub const DEFAULT_LAN_PORT: u16 = 47_800;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_AAD: &[u8] = b"duocast/control/v1";
+const TLS_SERVER_NAME: &str = "duocast.local";
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("endpoint: {0}")]
+    Endpoint(String),
+    #[error("TLS: {0}")]
+    Tls(String),
+    #[error("QUIC: {0}")]
+    Quic(#[from] quinn::ConnectionError),
+    #[error("QUIC connect: {0}")]
+    Connect(#[from] quinn::ConnectError),
+    #[error("stream: {0}")]
+    Stream(String),
+    #[error("protocol: {0}")]
+    Protocol(#[from] duocast_protocol::ProtocolError),
+    #[error("handshake timeout: {0}")]
+    Timeout(&'static str),
+    #[error("handshake ditolak: {code}: {message}")]
+    Rejected { code: String, message: String },
+    #[error("pairing: {0}")]
+    Pairing(String),
+    #[error("frame video replay/duplikat: {0}")]
+    Replay(u32),
+    #[error("sesi ditutup")]
+    Closed,
+    #[error("base64: {0}")]
+    Base64(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRoom {
+    pub room_id: String,
+    pub pair_code: String,
+    pub host_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinRoom {
+    pub room_id: String,
+    pub pair_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairRequest {
+    pub device_name: String,
+    pub platform: String,
+    pub remote_addr: SocketAddr,
+    pub sas: String,
+    pub agent_public: String,
+}
+
+/// Approval is the security gate. The UI supplies a channel-backed approver;
+/// tests use [`AutoApprover`].
+pub trait PairingApprover: Send + Sync {
+    fn approve(&self, request: &PairRequest) -> bool;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AutoApprover {
+    pub approved: bool,
+}
+
+impl PairingApprover for AutoApprover {
+    fn approve(&self, _request: &PairRequest) -> bool {
+        self.approved
+    }
+}
+
+pub struct HostServer {
+    endpoint: quinn::Endpoint,
+    room: HostRoom,
+    approver: Arc<dyn PairingApprover>,
+}
+
+impl HostServer {
+    pub fn bind(
+        addr: SocketAddr,
+        room: HostRoom,
+        approver: Arc<dyn PairingApprover>,
+    ) -> Result<Self, TransportError> {
+        let certified = rcgen::generate_simple_self_signed(vec![TLS_SERVER_NAME.to_owned()])
+            .map_err(|error| TransportError::Tls(error.to_string()))?;
+        let cert = CertificateDer::from(certified.cert.der().to_vec());
+        let key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+
+        let provider = crypto_provider();
+        let mut crypto = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|error| TransportError::Tls(error.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .map_err(|error| TransportError::Tls(error.to_string()))?;
+        crypto.alpn_protocols = vec![duocast_protocol::ALPN.as_bytes().to_vec()];
+
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(crypto)
+                .map_err(|error| TransportError::Tls(error.to_string()))?,
+        ));
+        server_config.transport = transport_config();
+
+        let endpoint = quinn::Endpoint::server(server_config, addr)
+            .map_err(|error| TransportError::Endpoint(error.to_string()))?;
+        info!(
+            room = %room.room_id,
+            addr = %endpoint.local_addr().map_err(|error| TransportError::Endpoint(error.to_string()))?,
+            "pairing server listening"
+        );
+        Ok(Self {
+            endpoint,
+            room,
+            approver,
+        })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
+        self.endpoint
+            .local_addr()
+            .map_err(|error| TransportError::Endpoint(error.to_string()))
+    }
+
+    pub fn room(&self) -> &HostRoom {
+        &self.room
+    }
+
+    pub fn close(&self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
+    }
+
+    /// Accept one Agent connection, run the pairing handshake and return an
+    /// encrypted session. Call repeatedly for serial reconnects.
+    pub async fn accept(&self) -> Result<HostSession, TransportError> {
+        let Some(incoming) = self.endpoint.accept().await else {
+            return Err(TransportError::Closed);
+        };
+        let connection = timeout(HANDSHAKE_TIMEOUT, incoming)
+            .await
+            .map_err(|_| TransportError::Timeout("quic connect"))?
+            .map_err(|error| TransportError::Endpoint(error.to_string()))?;
+        info!(remote = %connection.remote_address(), "agent connected");
+
+        let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, connection.accept_bi())
+            .await
+            .map_err(|_| TransportError::Timeout("control stream"))?
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+
+        let hello = timeout(HANDSHAKE_TIMEOUT, read_plain(&mut recv))
+            .await
+            .map_err(|_| TransportError::Timeout("hello"))??;
+        let ControlMessage::Hello {
+            proto,
+            room_id,
+            device_name,
+            platform,
+            pubkey,
+            pair_code,
+        } = hello
+        else {
+            let error = reject(&mut send, "PROTOCOL_MISMATCH", "hello tidak valid").await;
+            return Err(error);
+        };
+
+        if proto != PROTOCOL_VERSION {
+            return Err(reject(
+                &mut send,
+                "PROTOCOL_MISMATCH",
+                &format!("versi {proto}, Host memakai {PROTOCOL_VERSION}"),
+            )
+            .await);
+        }
+        if room_id != self.room.room_id {
+            return Err(reject(&mut send, "ROOM_NOT_FOUND", "room tidak cocok").await);
+        }
+        if pair_code != self.room.pair_code {
+            warn!(room = %room_id, "wrong pairing code");
+            return Err(reject(&mut send, "UNAUTHORIZED", "kode pairing salah").await);
+        }
+
+        let agent_public = decode_public_key(&pubkey)?;
+        let host_key = KeyPair::generate();
+        let shared = host_key.diffie_hellman(agent_public);
+        let keys = SessionKeys::derive(&room_id, host_key.public_bytes(), agent_public, shared)?;
+        let sas = keys.sas();
+
+        let hello_ack = ControlMessage::HelloAck {
+            proto: PROTOCOL_VERSION,
+            host_name: self.room.host_name.clone(),
+            pubkey: host_key.public_base64(),
+            sas: sas.clone(),
+        };
+        timeout(HANDSHAKE_TIMEOUT, write_plain(&mut send, &hello_ack))
+            .await
+            .map_err(|_| TransportError::Timeout("hello_ack"))??;
+
+        let request = PairRequest {
+            device_name: device_name.clone(),
+            platform: platform.clone(),
+            remote_addr: connection.remote_address(),
+            sas: sas.clone(),
+            agent_public: agent_public_base64(&agent_public),
+        };
+        if !self.approver.approve(&request) {
+            return Err(reject(&mut send, "PAIR_REJECTED", "Host menolak pairing").await);
+        }
+
+        timeout(
+            HANDSHAKE_TIMEOUT,
+            write_plain(&mut send, &ControlMessage::Approve { approved: true }),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout("approve"))??;
+
+        let control = ControlChannel::new(
+            send,
+            recv,
+            CipherState::new(SessionCipher::new(
+                keys.control_key(),
+                Direction::HostToAgent,
+            )?),
+            SessionCipher::new(keys.control_key(), Direction::AgentToHost)?,
+        );
+        let media = SessionCipher::new(keys.media_key(), Direction::AgentToHost)?;
+        info!(device = %device_name, sas = %sas, "pairing approved");
+
+        Ok(HostSession {
+            connection,
+            control,
+            media,
+            replay: ReplayWindow::new(),
+            peer: request,
+            sas,
+        })
+    }
+}
+
+pub struct AgentSession {
+    connection: quinn::Connection,
+    control: ControlChannel,
+    media: SessionCipher,
+    next_frame_id: u32,
+    sas: String,
+}
+
+impl AgentSession {
+    pub async fn connect(
+        addr: SocketAddr,
+        room: JoinRoom,
+        device_name: impl Into<String>,
+        platform: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().expect("client bind addr"))
+            .map_err(|error| TransportError::Endpoint(error.to_string()))?;
+        endpoint.set_default_client_config(client_config()?);
+
+        let connecting = endpoint
+            .connect(addr, TLS_SERVER_NAME)
+            .map_err(TransportError::Connect)?;
+        let connection = timeout(HANDSHAKE_TIMEOUT, connecting)
+            .await
+            .map_err(|_| TransportError::Timeout("quic connect"))??;
+
+        let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, connection.open_bi())
+            .await
+            .map_err(|_| TransportError::Timeout("control stream"))?
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+
+        let agent_key = KeyPair::generate();
+        let hello = ControlMessage::Hello {
+            proto: PROTOCOL_VERSION,
+            room_id: room.room_id.clone(),
+            device_name: device_name.into(),
+            platform: platform.into(),
+            pubkey: agent_key.public_base64(),
+            pair_code: room.pair_code,
+        };
+        timeout(HANDSHAKE_TIMEOUT, write_plain(&mut send, &hello))
+            .await
+            .map_err(|_| TransportError::Timeout("hello"))??;
+
+        let hello_ack = timeout(HANDSHAKE_TIMEOUT, read_plain(&mut recv))
+            .await
+            .map_err(|_| TransportError::Timeout("hello_ack"))??;
+        let (host_public, sas) = match hello_ack {
+            ControlMessage::HelloAck {
+                proto,
+                host_name: _,
+                pubkey,
+                sas,
+            } => {
+                if proto != PROTOCOL_VERSION {
+                    return Err(TransportError::Pairing(format!(
+                        "versi Host {proto}, Agent memakai {PROTOCOL_VERSION}"
+                    )));
+                }
+                (decode_public_key(&pubkey)?, sas)
+            }
+            ControlMessage::Reject { code, message } => {
+                return Err(TransportError::Rejected { code, message });
+            }
+            other => {
+                return Err(TransportError::Pairing(format!(
+                    "Host tidak mengirim hello_ack: {}",
+                    other.type_name()
+                )));
+            }
+        };
+        let shared = agent_key.diffie_hellman(host_public);
+        let keys =
+            SessionKeys::derive(&room.room_id, host_public, agent_key.public_bytes(), shared)?;
+        let computed_sas = keys.sas();
+        if computed_sas != sas {
+            return Err(TransportError::Pairing("SAS Host tidak cocok".into()));
+        }
+
+        let approval = timeout(HANDSHAKE_TIMEOUT, read_plain(&mut recv))
+            .await
+            .map_err(|_| TransportError::Timeout("approval"))??;
+        match approval {
+            ControlMessage::Approve { approved: true } => {}
+            ControlMessage::Reject { code, message } => {
+                return Err(TransportError::Rejected { code, message });
+            }
+            ControlMessage::Approve { approved: false } => {
+                return Err(TransportError::Rejected {
+                    code: "PAIR_REJECTED".into(),
+                    message: "Host menolak pairing".into(),
+                });
+            }
+            other => {
+                return Err(TransportError::Pairing(format!(
+                    "pesan approval tidak dikenal: {}",
+                    other.type_name()
+                )));
+            }
+        }
+
+        let control = ControlChannel::new(
+            send,
+            recv,
+            CipherState::new(SessionCipher::new(
+                keys.control_key(),
+                Direction::AgentToHost,
+            )?),
+            SessionCipher::new(keys.control_key(), Direction::HostToAgent)?,
+        );
+        let media = SessionCipher::new(keys.media_key(), Direction::AgentToHost)?;
+        info!(sas = %computed_sas, "pairing accepted");
+
+        Ok(Self {
+            connection,
+            control,
+            media,
+            next_frame_id: 0,
+            sas: computed_sas,
+        })
+    }
+
+    pub fn sas(&self) -> &str {
+        &self.sas
+    }
+
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
+    pub async fn send_control(&mut self, message: &ControlMessage) -> Result<(), TransportError> {
+        self.control.send(message).await
+    }
+
+    pub async fn recv_control(&mut self) -> Result<ControlMessage, TransportError> {
+        self.control.recv().await
+    }
+
+    /// Send one encrypted video payload on a new uni stream. The header uses
+    /// the protocol's H.264 framing even while the payload is still a test
+    /// payload; the next encoder step only replaces the bytes.
+    pub async fn send_video(
+        &mut self,
+        flags: VideoFlags,
+        width: u16,
+        height: u16,
+        timestamp_us: u64,
+        payload: &[u8],
+    ) -> Result<u32, TransportError> {
+        let frame_id = self.next_frame_id;
+        let header = VideoHeader::new(flags, frame_id, timestamp_us, width, height);
+        let sealed = VideoFrame::seal(&self.media, header, payload)?;
+        let mut send = self
+            .connection
+            .open_uni()
+            .await
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        send.write_all(&sealed)
+            .await
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        send.finish()
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        self.next_frame_id = self
+            .next_frame_id
+            .checked_add(1)
+            .ok_or_else(|| TransportError::Pairing("frame id habis".into()))?;
+        Ok(frame_id)
+    }
+}
+
+pub struct HostSession {
+    connection: quinn::Connection,
+    control: ControlChannel,
+    media: SessionCipher,
+    replay: ReplayWindow,
+    peer: PairRequest,
+    sas: String,
+}
+
+impl HostSession {
+    pub fn peer(&self) -> &PairRequest {
+        &self.peer
+    }
+
+    pub fn sas(&self) -> &str {
+        &self.sas
+    }
+
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
+    pub async fn send_control(&mut self, message: &ControlMessage) -> Result<(), TransportError> {
+        self.control.send(message).await
+    }
+
+    pub async fn recv_control(&mut self) -> Result<ControlMessage, TransportError> {
+        self.control.recv().await
+    }
+
+    /// Receive one video frame. Frames outside the replay window (or repeated
+    /// frame ids) are rejected.
+    pub async fn recv_video(&mut self) -> Result<(VideoHeader, Vec<u8>), TransportError> {
+        let mut recv = self
+            .connection
+            .accept_uni()
+            .await
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        let limit = MAX_VIDEO_PAYLOAD + VIDEO_HEADER_LEN + NONCE_LEN + TAG_LEN;
+        let bytes = recv
+            .read_to_end(limit)
+            .await
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        let (header, payload) = VideoFrame::open(&self.media, &bytes)?;
+        if !self.replay.check_and_update(header.frame_id) {
+            return Err(TransportError::Replay(header.frame_id));
+        }
+        Ok((header, payload))
+    }
+}
+
+struct ControlChannel {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    send_cipher: CipherState,
+    recv_cipher: SessionCipher,
+    recv_counter: u32,
+}
+
+impl ControlChannel {
+    fn new(
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+        send_cipher: CipherState,
+        recv_cipher: SessionCipher,
+    ) -> Self {
+        Self {
+            send,
+            recv,
+            send_cipher,
+            recv_cipher,
+            recv_counter: 0,
+        }
+    }
+
+    async fn send(&mut self, message: &ControlMessage) -> Result<(), TransportError> {
+        let frame = encode_frame(message)?;
+        let (_, sealed) = self.send_cipher.seal_next(CONTROL_AAD, &frame)?;
+        let len = u32::try_from(sealed.len())
+            .map_err(|_| TransportError::Pairing("control frame terlalu besar".into()))?;
+        self.send
+            .write_all(&len.to_be_bytes())
+            .await
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        self.send
+            .write_all(&sealed)
+            .await
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<ControlMessage, TransportError> {
+        let mut len = [0u8; 4];
+        self.recv
+            .read_exact(&mut len)
+            .await
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        let len = u32::from_be_bytes(len) as usize;
+        if len > MAX_CONTROL_MESSAGE + 4 + TAG_LEN {
+            return Err(TransportError::Pairing(
+                "control frame terlalu besar".into(),
+            ));
+        }
+        let mut sealed = vec![0u8; len];
+        self.recv
+            .read_exact(&mut sealed)
+            .await
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        let frame = self
+            .recv_cipher
+            .open(self.recv_counter, CONTROL_AAD, &sealed)?;
+        self.recv_counter = self
+            .recv_counter
+            .checked_add(1)
+            .ok_or_else(|| TransportError::Pairing("control counter habis".into()))?;
+        Ok(decode_frame(&frame)?)
+    }
+}
+
+async fn write_plain(
+    send: &mut quinn::SendStream,
+    message: &ControlMessage,
+) -> Result<(), TransportError> {
+    let frame = encode_frame(message)?;
+    send.write_all(&frame)
+        .await
+        .map_err(|error| TransportError::Stream(error.to_string()))
+}
+
+async fn read_plain(recv: &mut quinn::RecvStream) -> Result<ControlMessage, TransportError> {
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len)
+        .await
+        .map_err(|error| TransportError::Stream(error.to_string()))?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_CONTROL_MESSAGE {
+        return Err(TransportError::Pairing(
+            "pesan kontrol terlalu besar".into(),
+        ));
+    }
+    let mut frame = vec![0u8; 4 + len];
+    frame[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    recv.read_exact(&mut frame[4..])
+        .await
+        .map_err(|error| TransportError::Stream(error.to_string()))?;
+    Ok(decode_frame(&frame)?)
+}
+
+async fn reject(send: &mut quinn::SendStream, code: &str, message: &str) -> TransportError {
+    let _ = write_plain(
+        send,
+        &ControlMessage::Reject {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        },
+    )
+    .await;
+    let _ = send.finish();
+    // Give QUIC a moment to flush the rejection before the connection is
+    // dropped by the caller. A rejected handshake has no media to protect.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    TransportError::Rejected {
+        code: code.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+fn decode_public_key(encoded: &str) -> Result<[u8; 32], TransportError> {
+    let bytes = BASE64
+        .decode(encoded)
+        .map_err(|error| TransportError::Base64(error.to_string()))?;
+    bytes
+        .try_into()
+        .map_err(|_| TransportError::Pairing("public key bukan 32 byte".into()))
+}
+
+fn agent_public_base64(public: &[u8; 32]) -> String {
+    BASE64.encode(public)
+}
+
+fn transport_config() -> Arc<quinn::TransportConfig> {
+    let mut config = quinn::TransportConfig::default();
+    config.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(Duration::from_secs(10)).expect("idle timeout"),
+    ));
+    config.keep_alive_interval(Some(Duration::from_secs(2)));
+    config.max_concurrent_uni_streams(1024u32.into());
+    config.max_concurrent_bidi_streams(256u32.into());
+    Arc::new(config)
+}
+
+fn client_config() -> Result<quinn::ClientConfig, TransportError> {
+    let provider = crypto_provider();
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| TransportError::Tls(error.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![duocast_protocol::ALPN.as_bytes().to_vec()];
+
+    let mut config = quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(crypto)
+            .map_err(|error| TransportError::Tls(error.to_string()))?,
+    ));
+    config.transport_config(transport_config());
+    Ok(config)
+}
+
+#[allow(deprecated)]
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // rustls warns that ring lacks post-quantum support; that is acceptable
+    // for the LAN MVP and avoids the native aws-lc build.
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+#[derive(Debug)]
+struct AcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        // The session itself is authenticated by the SAS; TLS only protects
+        // the hop. Certificate pinning comes with the trusted-host work.
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn room() -> (HostRoom, JoinRoom) {
+        (
+            HostRoom {
+                room_id: "R7K2M9QX4A1B".into(),
+                pair_code: "123456".into(),
+                host_name: "Studio-PC".into(),
+            },
+            JoinRoom {
+                room_id: "R7K2M9QX4A1B".into(),
+                pair_code: "123456".into(),
+            },
+        )
+    }
+
+    fn server(approved: bool) -> (HostServer, JoinRoom) {
+        let (host_room, join) = room();
+        let server = HostServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            host_room,
+            Arc::new(AutoApprover { approved }),
+        )
+        .expect("bind");
+        (server, join)
+    }
+
+    #[tokio::test]
+    async fn approve_pair_and_exchange_encrypted_control_and_video() {
+        let (server, room) = server(true);
+        let addr = server.local_addr().expect("addr");
+        let accept = server.accept();
+        let connect = AgentSession::connect(addr, room, "Laptop-Test", "windows");
+        let (mut host, mut agent) = tokio::try_join!(accept, connect).expect("pair");
+        assert_eq!(host.sas(), agent.sas());
+        assert_eq!(host.peer().device_name, "Laptop-Test");
+
+        agent
+            .send_control(&ControlMessage::Ping { t0: 42 })
+            .await
+            .expect("send ping");
+        let ping = timeout(Duration::from_secs(2), host.recv_control())
+            .await
+            .expect("ping timeout")
+            .expect("ping");
+        assert_eq!(ping, ControlMessage::Ping { t0: 42 });
+
+        let payload = vec![0xAB; 2048];
+        agent
+            .send_video(VideoFlags::keyframe(), 960, 540, 1_234, &payload)
+            .await
+            .expect("send video");
+        let (header, received) = timeout(Duration::from_secs(2), host.recv_video())
+            .await
+            .expect("video timeout")
+            .expect("video");
+        assert_eq!(header.width, 960);
+        assert_eq!(header.height, 540);
+        assert!(header.flags.is_keyframe());
+        assert_eq!(received, payload);
+
+        agent
+            .send_control(&ControlMessage::Bye {
+                reason: "test".into(),
+            })
+            .await
+            .expect("bye");
+        let bye = timeout(Duration::from_secs(2), host.recv_control())
+            .await
+            .expect("bye timeout")
+            .expect("bye");
+        assert!(matches!(bye, ControlMessage::Bye { .. }));
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn host_rejection_reaches_agent() {
+        let (server, room) = server(false);
+        let addr = server.local_addr().expect("addr");
+        let (host_result, agent_result) = tokio::join!(
+            server.accept(),
+            AgentSession::connect(addr, room, "Laptop-Test", "windows")
+        );
+        assert!(
+            matches!(agent_result, Err(TransportError::Rejected { ref code, .. }) if code == "PAIR_REJECTED"),
+            "agent={:?}",
+            agent_result.as_ref().err()
+        );
+        assert!(matches!(
+            host_result,
+            Err(TransportError::Rejected { ref code, .. }) if code == "PAIR_REJECTED"
+        ));
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn wrong_pair_code_is_unauthorized() {
+        let (server, mut room) = server(true);
+        room.pair_code = "000000".into();
+        let addr = server.local_addr().expect("addr");
+        let (host_result, agent_result) = tokio::join!(
+            server.accept(),
+            AgentSession::connect(addr, room, "Laptop-Test", "windows")
+        );
+        assert!(
+            matches!(agent_result, Err(TransportError::Rejected { ref code, .. }) if code == "UNAUTHORIZED"),
+            "agent={:?}",
+            agent_result.as_ref().err()
+        );
+        assert!(matches!(
+            host_result,
+            Err(TransportError::Rejected { ref code, .. }) if code == "UNAUTHORIZED"
+        ));
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn wrong_room_is_not_found() {
+        let (server, mut room) = server(true);
+        room.room_id = "WRONGROOM123".into();
+        let addr = server.local_addr().expect("addr");
+        let (host_result, agent_result) = tokio::join!(
+            server.accept(),
+            AgentSession::connect(addr, room, "Laptop-Test", "windows")
+        );
+        assert!(
+            matches!(agent_result, Err(TransportError::Rejected { ref code, .. }) if code == "ROOM_NOT_FOUND"),
+            "agent={:?}",
+            agent_result.as_ref().err()
+        );
+        assert!(matches!(
+            host_result,
+            Err(TransportError::Rejected { ref code, .. }) if code == "ROOM_NOT_FOUND"
+        ));
+        server.close();
+    }
+}

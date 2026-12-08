@@ -16,6 +16,7 @@ duocast-capture.workspace = true
 duocast-compositor.workspace = true
 duocast-core.workspace = true
 duocast-protocol.workspace = true
+duocast-transport.workspace = true
 duocast-storage.workspace = true
 duocast-ui.workspace = true
 anyhow.workspace = true
@@ -29,4 +30,5 @@ egui.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 wgpu.workspace = true
 pollster = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 fs2 = "0.4"

@@ -18,6 +18,10 @@ pub enum ControlMessage {
         platform: String,
         /// Base64 X25519 public key.
         pubkey: String,
+        /// Six-digit room code. Optional for older v1 peers; the Host must
+        /// reject a missing/incorrect code on LAN pairing.
+        #[serde(default)]
+        pair_code: String,
     },
     HelloAck {
         proto: u16,
@@ -241,6 +245,7 @@ mod tests {
                 device_name: "Laptop-Andi".into(),
                 platform: "windows".into(),
                 pubkey: "BASE64".into(),
+                pair_code: "123456".into(),
             },
             ControlMessage::HelloAck {
                 proto: 1,
@@ -312,6 +317,7 @@ mod tests {
         let text = serde_json::to_string(&samples()[0]).unwrap();
         assert!(text.contains("\"roomId\""));
         assert!(text.contains("\"deviceName\""));
+        assert!(text.contains("\"pairCode\""));
         assert!(!text.contains("room_id"));
         assert_eq!(take_frame(&frame).unwrap().unwrap().0, samples()[0]);
     }

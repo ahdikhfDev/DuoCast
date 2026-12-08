@@ -1,0 +1,17 @@
+[package]
+name = "duocast-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "QUIC transport and pairing for DuoCast."
+
+[dependencies]
+duocast-protocol.workspace = true
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+base64.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

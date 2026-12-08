@@ -7,6 +7,7 @@ members = [
     "crates/compositor",
     "crates/core",
     "crates/protocol",
+    "crates/transport",
     "crates/storage",
     "crates/ui",
 ]
@@ -23,6 +24,7 @@ duocast-compositor = { path = "crates/compositor" }
 duocast-core = { path = "crates/core" }
 duocast-protocol = { path = "crates/protocol" }
 duocast-storage = { path = "crates/storage" }
+duocast-transport = { path = "crates/transport" }
 duocast-ui = { path = "crates/ui" }
 
 anyhow = "1.0"

@@ -1,8 +1,8 @@
 # DuoCast — Implementation Status
 
-**Baseline:** Phase 0–3 (2026-12-09)
+**Baseline:** Phase 0–3 complete, Phase 4 transport core (2026-12-09)
 **Build verified:** Windows 11 x86_64, Rust 1.100.1, GNU/MinGW local toolchain
-**Scope:** Windows screen/audio capture, GPU-composited program canvas, live preview and live meters. Transport, codecs and RTMP output are still future phases.
+**Scope:** Windows screen/audio capture, GPU-composited program canvas, live preview and live meters, plus a QUIC pairing/transport core. UI wiring, codecs and RTMP output are still future work.
 
 This report follows `16-IMPLEMENTATION-ROADMAP.md` and the Definition of Done in `17-ACCEPTANCE-CRITERIA.md`. It is deliberately conservative: a capability is listed as done only when there is a reproducible command or a captured window.
 
@@ -151,11 +151,12 @@ cargo +stable-x86_64-pc-windows-gnu test -p duocast-compositor -- --nocapture
 cargo +stable-x86_64-pc-windows-gnu run -p duocast -- --no-ui --data-dir ./tmp/duocast-check
 cargo +stable-x86_64-pc-windows-gnu run -p duocast -- --capture-test
 cargo +stable-x86_64-pc-windows-gnu run -p duocast -- --shared-capture-test --shared-capture-save ./tmp/shared-frame.png
+cargo +stable-x86_64-pc-windows-gnu run -p duocast -- --transport-test
 ```
 
 On this machine the GNU toolchain override is required because `rust-toolchain.toml` resolves `stable` to the host MSVC toolchain and Visual Studio Build Tools are absent. CI uses MSVC.
 
-### Test result at Phase 3
+### Test result at Phase 4 core
 
 ```text
 duocast             3 passed
@@ -164,7 +165,8 @@ duocast-compositor  7 passed (4 of them read pixels back from a real GPU)
 duocast-core       56 passed
 duocast-protocol   30 passed
 duocast-storage    11 passed
-total             112 passed, 0 failed
+duocast-transport   4 passed (real QUIC loopback)
+total             116 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -179,6 +181,47 @@ total             112 passed, 0 failed
 - [Settings](screenshots/settings.png)
 - [Diagnostics](screenshots/diagnostics.png)
 
+## Phase 4 — QUIC transport core (in progress)
+
+| DoD item | Status | Evidence |
+|---|---|---|
+| QUIC endpoint + TLS 1.3 | **Done (core)** | `crates/transport`; `quinn` + rustls, ALPN `duocast/1`, self-signed cert, 10 s idle / 2 s keepalive |
+| Pairing room + code gate | **Done (core)** | `Hello` carries `roomId` + `pairCode`; wrong room → `ROOM_NOT_FOUND`, wrong code → `UNAUTHORIZED` before `HelloAck` |
+| Host approval gate | **Done (core)** | `PairingApprover` receives device name, platform, remote address and SAS; rejection sends `PAIR_REJECTED` |
+| X25519 / HKDF / SAS | **Done** | host + agent derive identical keys and 6-character SAS; loopback test asserts equality |
+| Encrypted control channel | **Done** | length-prefixed MessagePack, ChaCha20-Poly1305 with per-direction counters, no plaintext after approval |
+| Encrypted video framing | **Done (test payload)** | one uni stream per frame; `VideoFrame::seal/open`, 12-byte nonce + 16-byte tag, replay window |
+| Loopback end-to-end test | **Done** | `--transport-test`: pair, 4 KiB encrypted frame, encrypted ping, SAS match, 4 ms |
+| Host/Agent UI wiring + approval dialog | Not done | transport crate is not yet used by the screens |
+| mDNS discovery + manual IP join | Not done | planned `_duocast._udp.local`; UI still shows the Phase 1 pairing shell |
+| Reconnect / keyframe request / stats loop | Not done | protocol messages exist, scheduler does not |
+| H.264 encode/decode | Not done | frame envelope is final; payload is still a test payload. Local FFmpeg has `h264_mf`, `h264_nvenc`, `h264_qsv`; GPL libx264 is present but the planned build avoids GPL |
+
+### Transport evidence
+
+```bash
+cargo run -p duocast -- --transport-test
+```
+
+```json
+{
+  "ok": true,
+  "listen": "127.0.0.1:58097",
+  "sas": "ZF73S4",
+  "sas_match": true,
+  "frame_id": 0,
+  "width": 960,
+  "height": 540,
+  "keyframe": true,
+  "bytes": 4096,
+  "bytes_match": true,
+  "control_ok": true,
+  "elapsed_ms": 4
+}
+```
+
+This runs Host and Agent in one process over a real QUIC/UDP loopback connection; it is not a mocked channel.
+
 ## What is deliberately not done
 
 | Area | State | Owner phase |
@@ -187,7 +230,8 @@ total             112 passed, 0 failed
 | Shared-texture import on DX12/non-Vulkan | Only the Vulkan D3D11 import is implemented; other backends use the 960×540 CPU path | Phase 3 follow-up |
 | Adapter LUID matching | `PowerPreference::LowPower` is a heuristic; mismatched wgpu/WGC adapters fall back to CPU | Phase 3 follow-up |
 | Window capture / DXGI fallback | Monitor WGC only, unchanged from Phase 2 | Phase 2/4 follow-up |
-| QUIC server/client, mDNS, pairing approval | Not started | Phase 4 |
+| Host/Agent UI wiring, approval dialog, mDNS, reconnect | Transport core only; screens still use the Phase 1 shell | Phase 4 |
+| H.264 encoder/decoder and keyframe loop | Frame envelope is implemented; payload is a test payload | Phase 4 / 6 |
 | Opus transport, jitter buffer, clock sync, mixer DSP | Capture levels only; no encoded media or mix | Phase 5 |
 | H.264/AAC encode, RTMP fan-out, recording | UI scaffolding only | Phase 6 |
 | Relay rooms / forwarding | Skeleton refuses to run; health-check only | Phase 7 |
@@ -207,11 +251,16 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 8. **FFmpeg licensing** — no FFmpeg is linked yet. The planned LGPL-only build, hardware encoders and OpenH264 fallback still need legal and distribution review (docs `01`, `15`).
 9. **GPU test skip** — 4 compositor tests skip when no adapter or Vulkan external-memory feature is present. A passing CI run without a GPU driver proves compilation, not pixels; the pixel proof above is from the local Intel UHD 770.
 10. **Static-screen stall** — WGC is update-driven, so a completely static desktop can deliver no frames for seconds. The current 3 s `CAPTURE_STALLED` warning may fire during normal idle use; the UI animation in the benchmark hides it. Treat "no update" as idle rather than a fault in a later pass.
+11. **TLS is accept-any** — the Agent accepts the Host's self-signed certificate because the X25519 SAS authenticates the session. Certificate pinning/trusted-host storage is still required before exposing the LAN port beyond a trusted network.
+12. **Reject flush** — a rejected handshake sleeps 100 ms so the QUIC rejection reaches the Agent before the connection closes. This is a small fix; a proper acknowledgment or connection-close frame is cleaner.
+13. **H.264 is not wired** — the QUIC frame envelope is final, but the Agent still sends a test payload. The local FFmpeg has Media Foundation/NVENC/QSV encoders; the shipped build must use an LGPL-compatible path (no GPL x264).
 
-## Next phase — Phase 4 (transport)
+## Next phase — finish Phase 4
 
-1. Start Phase 4: QUIC server/client, mDNS discovery, pairing approval and relay health.
-2. Add monitor hotplug/source-lost recovery while the output stays alive.
-3. Keep the test-pattern and WASAPI paths for deterministic CI.
-4. Optional Phase 3 follow-up: match the Vulkan and D3D11 adapters by LUID and/or add a DX12 import so zero-copy is not Vulkan-only.
-5. Optional Phase 3 follow-up: record a real game/video benchmark before making a 1080p60 claim.
+1. Wire the Host/Agent screens to `duocast-transport`: join by IP/code, show the approval dialog with device name + SAS, start/stop media.
+2. Encode the Host's captured screen to H.264 (Media Foundation / NVENC / QSV first; keep the GPL `libx264` path out of the shipped build) and feed the existing uni-stream framing.
+3. Add mDNS `_duocast._udp.local` discovery, manual `IP:port` fallback, reconnect backoff and keyframe requests.
+4. Add monitor hotplug/source-lost recovery while the output stays alive.
+5. Keep the test-pattern and WASAPI paths for deterministic CI.
+6. Optional Phase 3 follow-up: match the Vulkan and D3D11 adapters by LUID and/or add a DX12 import so zero-copy is not Vulkan-only.
+7. Optional Phase 3 follow-up: record a real game/video benchmark before making a 1080p60 claim.

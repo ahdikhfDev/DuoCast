@@ -78,6 +78,10 @@ pub struct Cli {
     #[arg(long, value_name = "PNG", hide = true)]
     pub shared_capture_save: Option<PathBuf>,
 
+    /// Development helper: pair Host + Agent over QUIC on loopback.
+    #[arg(long, hide = true)]
+    pub transport_test: bool,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,
