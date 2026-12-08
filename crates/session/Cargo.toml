@@ -1,0 +1,16 @@
+[package]
+name = "duocast-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Host/Agent session runtime and JPEG preview frames for DuoCast."
+
+[dependencies]
+duocast-core.workspace = true
+duocast-protocol.workspace = true
+duocast-transport.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+tokio = { version = "1", features = ["rt", "time"] }
+thiserror.workspace = true
+tracing.workspace = true

@@ -43,6 +43,7 @@ pub struct CanvasOutcome {
 
 pub struct CanvasSources<'a> {
     pub live: bool,
+    pub agent_live: bool,
     pub capture: Option<(&'a egui::TextureHandle, Size)>,
     pub program_texture: Option<egui::TextureId>,
 }
@@ -57,6 +58,7 @@ pub fn program_canvas(
 ) -> CanvasOutcome {
     let CanvasSources {
         live,
+        agent_live,
         capture,
         program_texture,
     } = sources;
@@ -161,6 +163,8 @@ pub fn program_canvas(
                 } else {
                     "HOST · TEST PATTERN"
                 }
+            } else if agent_live {
+                "LAPTOP · LIVE"
             } else {
                 "LAPTOP · OFFLINE"
             };

@@ -156,9 +156,13 @@ fn run() -> anyhow::Result<()> {
         screen,
         agent_code: code,
         screenshot: cli.screenshot.clone(),
+        screenshot_frames: cli.screenshot_frames,
         open_settings: cli.open_settings,
         open_diagnostics: cli.open_diagnostics,
         auto_capture: cli.auto_capture,
+        host_pairing: cli.host_pairing,
+        auto_approve: cli.auto_approve,
+        join_host: cli.join_host.clone(),
     };
 
     let viewport = egui::ViewportBuilder::default()

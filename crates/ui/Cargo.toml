@@ -11,6 +11,7 @@ duocast-capture.workspace = true
 duocast-compositor.workspace = true
 duocast-core.workspace = true
 duocast-protocol.workspace = true
+duocast-session.workspace = true
 duocast-storage.workspace = true
 eframe.workspace = true
 egui.workspace = true

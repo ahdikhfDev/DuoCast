@@ -28,6 +28,11 @@ pub enum ControlMessage {
         host_name: String,
         pubkey: String,
         sas: String,
+        /// The Host's room id. A manual `IP + 6-digit code` join sends an empty
+        /// room id in `Hello`; the Host returns its room here so both sides
+        /// derive keys with the same salt.
+        #[serde(default)]
+        room_id: String,
     },
     Approve {
         approved: bool,
@@ -252,6 +257,7 @@ mod tests {
                 host_name: "Studio-PC".into(),
                 pubkey: "BASE64".into(),
                 sas: "7K3M9Q".into(),
+                room_id: "R7K2M9QX4A1B".into(),
             },
             ControlMessage::Approve { approved: true },
             ControlMessage::Reject {

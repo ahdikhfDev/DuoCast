@@ -4,7 +4,7 @@
 
 **Dua layar. Satu studio.** A native Rust desktop app that captures a PC and a laptop, composes them on one 1920×1080 canvas, mixes their audio, and streams to up to three RTMP destinations from a single encode.
 
-> Status: **Phase 0–3 complete, Phase 4 transport core.** The native UI, Windows screen capture, WASAPI mic/loopback meters, GPU compositor/program texture, scene model, protocol/crypto, local storage and settings are implemented and tested. QUIC pairing, encrypted control and encrypted video framing now work on loopback; UI wiring, H.264, mDNS, reconnect and RTMP output are the next steps. See [implementation status](docs/IMPLEMENTATION-STATUS.md).
+> Status: **Phase 0–3 complete, Phase 4 Host ↔ Agent link.** The native UI, Windows screen capture, WASAPI mic/loopback meters, GPU compositor/program texture, scene model, protocol/crypto, local storage and settings are implemented and tested. A Host and Agent can now pair with a 6-digit code, show the SAS approval, and stream a live 960×540 JPEG preview of the Agent screen into the Host compositor over QUIC. H.264, mDNS, reconnect and RTMP output are the next steps. See [implementation status](docs/IMPLEMENTATION-STATUS.md).
 
 ![DuoCast Host studio with live screen capture](docs/screenshots/host-live.png)
 
@@ -19,10 +19,11 @@
 - **Agent share shell** — source preview, monitor selector, system/mic audio toggles, capture consent state, pairing code entry, relay address and a red capture indicator.
 - **Pairing-ready protocol** — control messages v1 (MessagePack + `u32` framing), X25519 → HKDF → ChaCha20-Poly1305, six-character SAS, media headers for H.264/Opus, AEAD framing and a 1024-packet replay window.
 - **QUIC transport core** — `quinn` + TLS 1.3 with ALPN `duocast/1`, room/pair-code gate, Host approval callback, encrypted control channel and one encrypted uni stream per video frame. `--transport-test` pairs Host and Agent over real UDP loopback and verifies SAS, control and a 4 KiB frame.
+- **Live Host ↔ Agent link** — the Agent enters `IP:port` + 6-digit code, the Host approves the SAS, and the Agent sends 960×540 JPEG preview frames at 15 fps. The Host decodes them into the compositor's laptop source; `AGENT LIVE` and `LAPTOP · LIVE` reflect the remote session. See [host-linked.png](docs/screenshots/host-linked.png) and [agent-linked.png](docs/screenshots/agent-linked.png).
 - **Local-first storage** — SQLite schema + migrations, profiles/scenes/destinations, session history and settings. Stream keys go to the OS keychain only, never SQLite/TOML/logs.
 - **Deterministic test source** — SMPTE-style bars, moving box, A/V sync flash, timecode and a 1 kHz beep every second, all generated in code.
 - **Operational hygiene** — config repair with backup, atomic saves, single-instance lock, rolling JSON logs, redacted diagnostics, `--no-ui` headless checks and a development screenshot flag.
-- **Quality gates** — 116 unit/property/GPU/QUIC tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
+- **Quality gates** — 119 unit/property/GPU/QUIC/link tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
 
 ![Role picker](docs/screenshots/role-select.png)
 
@@ -32,8 +33,8 @@ These are intentional Phase 3+ items, not hidden stubs:
 
 - macOS ScreenCaptureKit and Linux PipeWire/X11 capture.
 - Shared-texture import on DX12/non-Vulkan backends; those machines currently use the 960×540 CPU fallback.
-- Host/Agent UI wiring for QUIC pairing, mDNS discovery, reconnect/keyframe loop and the relay server.
-- H.264 encode/decode; the QUIC frame envelope is ready but still carries a test payload.
+- mDNS discovery, reconnect/keyframe loop and the relay server.
+- H.264 encode/decode; the live link currently carries a JPEG preview payload over the final frame envelope.
 - H.264/Opus encode/decode, jitter buffer and A/V clock sync.
 - RTMP muxing, fan-out, recording and connection tests.
 - macOS/Linux runtime verification, installers, code signing and auto-update.
@@ -93,13 +94,14 @@ crates/
   core/             config, paths, layout maths, scene model, stats, test pattern
   protocol/         control messages, crypto, media framing, replay window
   transport/        QUIC pairing/session, TLS, encrypted control + video streams
+  session/          Host/Agent runtime, approval events, JPEG preview frames
   storage/          SQLite migrations/queries + OS keychain wrapper
   ui/               egui shell, theme, studio/agent screens, dialogs
 docs/               planning baseline + implementation status
 assets/             DuoCast icon, bundled fonts and licenses
 ```
 
-The design follows the planning set's separation: capture → compose → one encode → RTMP fan-out. On Windows/Vulkan, WGC frames stay on the GPU and feed the compositor through a shared-texture ring; when the backend or adapter cannot import them, the app falls back to one 960×540 upload per frame. The GPU then composes the 1920×1080 program texture that the preview reads. The Phase 4 transport core already pairs two peers, derives the E2E keys and moves encrypted control/video frames over QUIC; the UI, codec and discovery layers are the remaining work. The UI never invents a live state; phases are surfaced in the interface and in [IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
+The design follows the planning set's separation: capture → compose → one encode → RTMP fan-out. On Windows/Vulkan, WGC frames stay on the GPU and feed the compositor through a shared-texture ring; when the backend or adapter cannot import them, the app falls back to one 960×540 upload per frame. The GPU then composes the 1920×1080 program texture that the preview reads. On the Agent side, the current preview path encodes JPEG from the CPU capture and sends it over the encrypted QUIC frame envelope; the Host decodes it into the laptop source. H.264/GPU encode, mDNS and reconnect are the remaining Phase 4 work. The UI never invents a live state; phases are surfaced in the interface and in [IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
 
 ## Documentation
 

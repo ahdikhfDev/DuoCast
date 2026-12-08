@@ -4,6 +4,7 @@
 //! and RTMP encoding appear in later phases; the UI labels that boundary instead of
 //! pretending a stream is running.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use duocast_core::ids::{format_pair_code, new_pair_code, normalize_pair_code};
 use duocast_core::paths::AppPaths;
 use duocast_core::scene::Scene;
 use duocast_core::state::{AppMode, AppPhase};
+use duocast_session::{AgentEvent, AgentLink, HostEvent, HostLink};
 use duocast_storage::{Database, Destination, SceneSummary, SecretStore};
 
 pub use crate::theme::install;
@@ -40,9 +42,13 @@ pub struct Bootstrap {
     pub agent_code: Option<String>,
     /// Development/CI helper: capture the first settled frame and exit.
     pub screenshot: Option<std::path::PathBuf>,
+    pub screenshot_frames: u64,
     pub open_settings: bool,
     pub open_diagnostics: bool,
     pub auto_capture: bool,
+    pub host_pairing: bool,
+    pub auto_approve: bool,
+    pub join_host: Option<String>,
 }
 
 impl Default for Bootstrap {
@@ -52,9 +58,13 @@ impl Default for Bootstrap {
             screen: None,
             agent_code: None,
             screenshot: None,
+            screenshot_frames: 40,
             open_settings: false,
             open_diagnostics: false,
             auto_capture: false,
+            host_pairing: false,
+            auto_approve: false,
+            join_host: None,
         }
     }
 }
@@ -74,8 +84,18 @@ pub struct Toast {
     pub created: Instant,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingPair {
+    pub id: u64,
+    pub device: String,
+    pub platform: String,
+    pub remote: String,
+    pub sas: String,
+}
+
 pub struct AgentState {
     pub code: String,
+    pub host_addr: String,
     pub monitor: usize,
     pub system_audio: bool,
     pub microphone: bool,
@@ -87,6 +107,7 @@ impl AgentState {
     fn new(code: Option<String>) -> Self {
         Self {
             code: code.unwrap_or_default(),
+            host_addr: "127.0.0.1:47800".to_owned(),
             monitor: 0,
             system_audio: true,
             microphone: false,
@@ -136,6 +157,16 @@ pub struct DuoCastApp {
     pub compositor: Option<Compositor>,
     pub program_texture_id: Option<egui::TextureId>,
     pub last_test_pattern_upload: Instant,
+    pub host_link: Option<HostLink>,
+    pub agent_link: Option<AgentLink>,
+    pub pending_pair: Option<PendingPair>,
+    pub host_listen_addr: Option<String>,
+    pub remote_frame_size: Option<(u32, u32)>,
+    pub remote_sequence: u64,
+    pub link_status: String,
+    pub agent_link_sas: Option<String>,
+    pub last_agent_submit: Instant,
+    pub auto_approve: bool,
     pub agent: AgentState,
     pub toast: Option<Toast>,
     pub banner: Option<UiError>,
@@ -148,6 +179,7 @@ pub struct DuoCastApp {
     pub diagnostics: DiagnosticsState,
     pub show_about: bool,
     pub screenshot: Option<std::path::PathBuf>,
+    pub screenshot_frames: u64,
     pub screenshot_requested: bool,
     pub frames_rendered: u64,
     pub last_update: Instant,
@@ -209,6 +241,16 @@ impl DuoCastApp {
             compositor: None,
             program_texture_id: None,
             last_test_pattern_upload: Instant::now(),
+            host_link: None,
+            agent_link: None,
+            pending_pair: None,
+            host_listen_addr: None,
+            remote_frame_size: None,
+            remote_sequence: 0,
+            link_status: "Belum tersambung".to_owned(),
+            agent_link_sas: None,
+            last_agent_submit: Instant::now(),
+            auto_approve: bootstrap.auto_approve,
             agent: AgentState::new(bootstrap.agent_code),
             toast: None,
             banner: config_warning
@@ -222,6 +264,7 @@ impl DuoCastApp {
             diagnostics: DiagnosticsState::default(),
             show_about: false,
             screenshot: bootstrap.screenshot,
+            screenshot_frames: bootstrap.screenshot_frames.max(1),
             screenshot_requested: false,
             frames_rendered: 0,
             last_update: Instant::now(),
@@ -246,6 +289,13 @@ impl DuoCastApp {
         }
         if bootstrap.auto_capture {
             app.start_capture();
+        }
+        if bootstrap.host_pairing {
+            app.start_host_pairing();
+        }
+        if let Some(addr) = bootstrap.join_host {
+            app.agent.host_addr = addr;
+            app.connect_agent();
         }
         app
     }
@@ -425,6 +475,225 @@ impl DuoCastApp {
         self.capture.is_some()
     }
 
+    pub fn agent_remote_live(&self) -> bool {
+        self.remote_frame_size.is_some()
+    }
+
+    pub fn start_host_pairing(&mut self) {
+        if self.host_link.is_some() {
+            return;
+        }
+        let bind = duocast_session::DEFAULT_BIND
+            .parse()
+            .expect("DEFAULT_BIND is valid");
+        match HostLink::start(bind) {
+            Ok(link) => {
+                self.host_link = Some(link);
+                self.pending_pair = None;
+                self.host_listen_addr = None;
+                self.link_status = "Menunggu Agent…".to_owned();
+                self.toast(
+                    "Pairing Host aktif. Bagikan kode ke laptop.",
+                    ToastKind::Success,
+                );
+            }
+            Err(error) => {
+                self.toast(format!("Pairing gagal: {error}"), ToastKind::Error);
+            }
+        }
+    }
+
+    pub fn stop_host_pairing(&mut self) {
+        self.host_link = None;
+        self.pending_pair = None;
+        self.host_listen_addr = None;
+        self.remote_frame_size = None;
+        self.link_status = "Pairing dihentikan".to_owned();
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.reset_agent();
+        }
+    }
+
+    pub fn approve_pair(&mut self, approved: bool) {
+        let Some(pair) = self.pending_pair.take() else {
+            return;
+        };
+        if let Some(link) = self.host_link.as_ref() {
+            link.approve(pair.id, approved);
+        }
+        self.toast(
+            if approved {
+                format!("{} disetujui.", pair.device)
+            } else {
+                format!("{} ditolak.", pair.device)
+            },
+            if approved {
+                ToastKind::Success
+            } else {
+                ToastKind::Warning
+            },
+        );
+    }
+
+    pub fn connect_agent(&mut self) {
+        if self.agent_link.is_some() {
+            return;
+        }
+        let Some(code) = normalize_pair_code(&self.agent.code) else {
+            self.toast("Kode pairing harus 6 digit.", ToastKind::Warning);
+            return;
+        };
+        let Some(addr) = parse_host_addr(&self.agent.host_addr) else {
+            self.toast(
+                "Alamat Host tidak valid. Contoh: 192.168.1.10:47800",
+                ToastKind::Warning,
+            );
+            return;
+        };
+        let device = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Laptop".to_owned());
+        match AgentLink::connect(addr, String::new(), code, device) {
+            Ok(link) => {
+                self.agent_link = Some(link);
+                self.agent_link_sas = None;
+                self.link_status = format!("Menyambung ke {addr}…");
+                self.toast("Mencari Host di jaringan…", ToastKind::Info);
+                // The Agent sends JPEG preview frames, so it needs the CPU
+                // capture path. Restart if it was using the shared GPU path.
+                if self.capture_shared {
+                    self.stop_capture();
+                    self.start_capture();
+                }
+            }
+            Err(error) => {
+                self.toast(format!("Gagal menyambung: {error}"), ToastKind::Error);
+            }
+        }
+    }
+
+    pub fn disconnect_agent(&mut self) {
+        self.agent_link = None;
+        self.agent_link_sas = None;
+        self.link_status = "Terputus".to_owned();
+    }
+
+    fn sync_links(&mut self) {
+        let host_events: Vec<HostEvent> = self
+            .host_link
+            .as_ref()
+            .map(|link| std::iter::from_fn(|| link.try_event()).collect())
+            .unwrap_or_default();
+        for event in host_events {
+            match event {
+                HostEvent::Listening { addr } => {
+                    self.host_listen_addr = Some(addr.to_string());
+                    self.link_status = format!("Mendengarkan di {addr}");
+                }
+                HostEvent::PairRequest {
+                    id,
+                    device,
+                    platform,
+                    remote,
+                    sas,
+                } => {
+                    self.link_status = format!("{device} meminta izin");
+                    self.pending_pair = Some(PendingPair {
+                        id,
+                        device,
+                        platform,
+                        remote,
+                        sas,
+                    });
+                    if self.auto_approve {
+                        self.approve_pair(true);
+                    }
+                }
+                HostEvent::Ready { device, sas } => {
+                    self.link_status = format!("{device} tersambung · SAS {sas}");
+                    self.toast(
+                        format!("{device} tersambung. SAS {sas}."),
+                        ToastKind::Success,
+                    );
+                }
+                HostEvent::Frame {
+                    sequence,
+                    width,
+                    height,
+                    jpeg_bytes,
+                } => {
+                    if let Some(frame) = self.host_link.as_ref().and_then(|link| link.take_frame())
+                    {
+                        if let Some(compositor) = self.compositor.as_mut() {
+                            compositor.update_agent_frame(frame.width, frame.height, &frame.rgba);
+                        }
+                        self.remote_frame_size = Some((frame.width, frame.height));
+                        self.remote_sequence = frame.sequence;
+                        self.link_status = format!(
+                            "Agent live · {width}×{height} · {:.0} KB",
+                            jpeg_bytes as f32 / 1024.0
+                        );
+                        tracing::debug!(sequence, width, height, "remote frame applied");
+                    }
+                }
+                HostEvent::Disconnected { reason } => {
+                    self.link_status = format!("Agent terputus: {reason}");
+                    self.remote_frame_size = None;
+                    if let Some(compositor) = self.compositor.as_mut() {
+                        compositor.reset_agent();
+                    }
+                    self.toast("Agent terputus dari Host.", ToastKind::Warning);
+                }
+                HostEvent::Error(error) => {
+                    tracing::warn!(%error, "host link error");
+                    self.link_status = error.clone();
+                }
+            }
+        }
+
+        let agent_events: Vec<AgentEvent> = self
+            .agent_link
+            .as_ref()
+            .map(|link| std::iter::from_fn(|| link.try_event()).collect())
+            .unwrap_or_default();
+        let mut drop_agent_link = false;
+        for event in agent_events {
+            match event {
+                AgentEvent::Connected { sas, remote } => {
+                    self.agent_link_sas = Some(sas.clone());
+                    self.link_status = format!("Tersambung ke {remote} · SAS {sas}");
+                    self.toast(
+                        format!("Tersambung ke Host. SAS {sas}."),
+                        ToastKind::Success,
+                    );
+                }
+                AgentEvent::FrameSent {
+                    width,
+                    height,
+                    jpeg_bytes,
+                    ..
+                } => {
+                    self.link_status = format!(
+                        "Mengirim {width}×{height} · {:.0} KB",
+                        jpeg_bytes as f32 / 1024.0
+                    );
+                }
+                AgentEvent::Disconnected { reason } => {
+                    self.link_status = format!("Host terputus: {reason}");
+                    self.toast("Koneksi ke Host terputus.", ToastKind::Warning);
+                    drop_agent_link = true;
+                }
+                AgentEvent::Error(error) => {
+                    self.link_status = error.clone();
+                    self.toast(format!("Link Agent: {error}"), ToastKind::Error);
+                    drop_agent_link = true;
+                }
+            }
+        }
+        if drop_agent_link {
+            self.agent_link = None;
+            self.agent_link_sas = None;
+        }
+    }
+
     pub fn start_capture(&mut self) {
         self.start_capture_mode(true);
     }
@@ -440,6 +709,7 @@ impl DuoCastApp {
         }
         let force_cpu = std::env::var_os("DUOCAST_FORCE_CPU_CAPTURE").is_some();
         let use_shared = allow_shared
+            && self.mode == AppMode::Host
             && !force_cpu
             && self
                 .compositor
@@ -611,6 +881,13 @@ impl DuoCastApp {
         self.capture_frame_size = Some((frame.width, frame.height));
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.update_host_frame(frame.width, frame.height, &frame.rgba);
+        }
+        if let Some(link) = self.agent_link.as_ref()
+            && self.agent_link_sas.is_some()
+            && self.last_agent_submit.elapsed() >= Duration::from_millis(66)
+        {
+            link.submit_frame(frame.width, frame.height, frame.rgba.clone());
+            self.last_agent_submit = Instant::now();
         }
         self.last_capture_sequence = frame.sequence;
         self.update_capture_rate(frame.sequence, "cpu");
@@ -1060,6 +1337,7 @@ impl eframe::App for DuoCastApp {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
         self.sync_capture(&ctx);
+        self.sync_links();
         self.update_compositor();
         self.handle_shortcuts(&ctx);
         self.top_bar(ui);
@@ -1124,7 +1402,7 @@ impl eframe::App for DuoCastApp {
 
         self.frames_rendered += 1;
         if let Some(path) = self.screenshot.clone()
-            && self.frames_rendered >= 40
+            && self.frames_rendered >= self.screenshot_frames
             && !self.screenshot_requested
         {
             self.screenshot_requested = true;
@@ -1159,4 +1437,20 @@ impl eframe::App for DuoCastApp {
 
 pub fn default_agent_code() -> String {
     format_pair_code(&new_pair_code())
+}
+
+fn parse_host_addr(input: &str) -> Option<SocketAddr> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    let port = duocast_session::DEFAULT_BIND
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse::<u16>().ok())
+        .unwrap_or(47_800);
+    format!("{trimmed}:{port}").parse().ok()
 }

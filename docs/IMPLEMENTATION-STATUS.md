@@ -165,8 +165,9 @@ duocast-compositor  7 passed (4 of them read pixels back from a real GPU)
 duocast-core       56 passed
 duocast-protocol   30 passed
 duocast-storage    11 passed
-duocast-transport   4 passed (real QUIC loopback)
-total             116 passed, 0 failed
+duocast-transport   5 passed (real QUIC loopback)
+duocast-session     2 passed (Host/Agent link + JPEG frame)
+total             119 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -174,6 +175,8 @@ total             116 passed, 0 failed
 ### UI screenshots (self-captured)
 
 - [Host studio with live GPU capture](screenshots/host-live.png)
+- [Host with a live Agent link (JPEG preview)](screenshots/host-linked.png)
+- [Agent connected to a Host](screenshots/agent-linked.png)
 - [Zero-copy composited frame (PNG evidence)](screenshots/shared-frame.png)
 - [Captured frame (CPU fallback)](screenshots/capture-frame.png)
 - [Agent share with shared-texture source card](screenshots/agent.png)
@@ -181,23 +184,27 @@ total             116 passed, 0 failed
 - [Settings](screenshots/settings.png)
 - [Diagnostics](screenshots/diagnostics.png)
 
-## Phase 4 — QUIC transport core (in progress)
+## Phase 4 — Host ↔ Agent link (in progress)
 
 | DoD item | Status | Evidence |
 |---|---|---|
-| QUIC endpoint + TLS 1.3 | **Done (core)** | `crates/transport`; `quinn` + rustls, ALPN `duocast/1`, self-signed cert, 10 s idle / 2 s keepalive |
-| Pairing room + code gate | **Done (core)** | `Hello` carries `roomId` + `pairCode`; wrong room → `ROOM_NOT_FOUND`, wrong code → `UNAUTHORIZED` before `HelloAck` |
-| Host approval gate | **Done (core)** | `PairingApprover` receives device name, platform, remote address and SAS; rejection sends `PAIR_REJECTED` |
-| X25519 / HKDF / SAS | **Done** | host + agent derive identical keys and 6-character SAS; loopback test asserts equality |
-| Encrypted control channel | **Done** | length-prefixed MessagePack, ChaCha20-Poly1305 with per-direction counters, no plaintext after approval |
-| Encrypted video framing | **Done (test payload)** | one uni stream per frame; `VideoFrame::seal/open`, 12-byte nonce + 16-byte tag, replay window |
-| Loopback end-to-end test | **Done** | `--transport-test`: pair, 4 KiB encrypted frame, encrypted ping, SAS match, 4 ms |
-| Host/Agent UI wiring + approval dialog | Not done | transport crate is not yet used by the screens |
-| mDNS discovery + manual IP join | Not done | planned `_duocast._udp.local`; UI still shows the Phase 1 pairing shell |
+| QUIC endpoint + TLS 1.3 | **Done** | `crates/transport`; `quinn` + rustls, ALPN `duocast/1`, self-signed cert, 10 s idle / 2 s keepalive |
+| Pairing room + code gate | **Done** | `Hello` carries `roomId` + `pairCode`; wrong room → `ROOM_NOT_FOUND`, wrong code → `UNAUTHORIZED` before `HelloAck` |
+| Manual `IP + 6-digit code` join | **Done** | empty room id in `Hello`; Host returns its room in `HelloAck` so both derive the same HKDF salt |
+| Host approval gate | **Done** | Host panel shows device, platform, remote address and SAS with Setujui/Tolak; rejection reaches the Agent as `PAIR_REJECTED` |
+| X25519 / HKDF / SAS | **Done** | host + agent derive identical keys and 6-character SAS; tests assert equality |
+| Encrypted control channel | **Done** | length-prefixed MessagePack, ChaCha20-Poly1305 with per-direction counters |
+| Encrypted video framing | **Done** | one uni stream per frame; `VideoFrame::seal/open`, nonce + tag, replay window |
+| Session runtime | **Done** | `crates/session` turns async QUIC into pollable Host/Agent events; dedicated runtime thread per link |
+| Screen preview path | **Done (JPEG preview)** | Agent CPU capture → JPEG q75 at 15 fps → QUIC → Host decode → compositor laptop source; [host-linked.png](screenshots/host-linked.png), [agent-linked.png](screenshots/agent-linked.png) |
+| mDNS discovery | Not done | manual IP works; `_duocast._udp.local` is next |
 | Reconnect / keyframe request / stats loop | Not done | protocol messages exist, scheduler does not |
-| H.264 encode/decode | Not done | frame envelope is final; payload is still a test payload. Local FFmpeg has `h264_mf`, `h264_nvenc`, `h264_qsv`; GPL libx264 is present but the planned build avoids GPL |
+| H.264 encode/decode | Not done | JPEG is the preview codec; the final frame envelope is already in place. Local FFmpeg has `h264_mf`, `h264_nvenc`, `h264_qsv`; GPL libx264 is present but the planned build avoids GPL |
+| Relay forwarding | Not done | Phase 7 skeleton only |
 
-### Transport evidence
+### Link evidence
+
+Raw transport test:
 
 ```bash
 cargo run -p duocast -- --transport-test
@@ -220,7 +227,14 @@ cargo run -p duocast -- --transport-test
 }
 ```
 
-This runs Host and Agent in one process over a real QUIC/UDP loopback connection; it is not a mocked channel.
+UI link test with two processes (dev flags; `DUOCAST_PAIR_CODE` is a local test override):
+
+```text
+Host : --mode host  --host-pairing --auto-approve --auto-capture
+Agent: --mode agent --join-host 127.0.0.1:47800 --code 246810 --auto-capture
+```
+
+Observed: Host shows `AGENT LIVE`, `LAPTOP · LIVE`, 960×540 JPEG frames, Agent shows `TERSAMBUNG`, SAS `2KWXCB`, “Mengirim 960×540 · 91 KB”. Screenshots: [host-linked.png](screenshots/host-linked.png), [agent-linked.png](screenshots/agent-linked.png).
 
 ## What is deliberately not done
 
@@ -230,8 +244,9 @@ This runs Host and Agent in one process over a real QUIC/UDP loopback connection
 | Shared-texture import on DX12/non-Vulkan | Only the Vulkan D3D11 import is implemented; other backends use the 960×540 CPU path | Phase 3 follow-up |
 | Adapter LUID matching | `PowerPreference::LowPower` is a heuristic; mismatched wgpu/WGC adapters fall back to CPU | Phase 3 follow-up |
 | Window capture / DXGI fallback | Monitor WGC only, unchanged from Phase 2 | Phase 2/4 follow-up |
-| Host/Agent UI wiring, approval dialog, mDNS, reconnect | Transport core only; screens still use the Phase 1 shell | Phase 4 |
-| H.264 encoder/decoder and keyframe loop | Frame envelope is implemented; payload is a test payload | Phase 4 / 6 |
+| mDNS discovery, reconnect, keyframe/stats loop | Manual IP/code link works; discovery and recovery do not | Phase 4 |
+| H.264 encoder/decoder | JPEG preview works end-to-end; H.264 payload is not wired | Phase 4 / 6 |
+| Relay forwarding across NAT | Skeleton only | Phase 7 |
 | Opus transport, jitter buffer, clock sync, mixer DSP | Capture levels only; no encoded media or mix | Phase 5 |
 | H.264/AAC encode, RTMP fan-out, recording | UI scaffolding only | Phase 6 |
 | Relay rooms / forwarding | Skeleton refuses to run; health-check only | Phase 7 |
@@ -253,13 +268,15 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 10. **Static-screen stall** — WGC is update-driven, so a completely static desktop can deliver no frames for seconds. The current 3 s `CAPTURE_STALLED` warning may fire during normal idle use; the UI animation in the benchmark hides it. Treat "no update" as idle rather than a fault in a later pass.
 11. **TLS is accept-any** — the Agent accepts the Host's self-signed certificate because the X25519 SAS authenticates the session. Certificate pinning/trusted-host storage is still required before exposing the LAN port beyond a trusted network.
 12. **Reject flush** — a rejected handshake sleeps 100 ms so the QUIC rejection reaches the Agent before the connection closes. This is a small fix; a proper acknowledgment or connection-close frame is cleaner.
-13. **H.264 is not wired** — the QUIC frame envelope is final, but the Agent still sends a test payload. The local FFmpeg has Media Foundation/NVENC/QSV encoders; the shipped build must use an LGPL-compatible path (no GPL x264).
+13. **H.264 is not wired** — the QUIC frame envelope is final, but the Agent still sends a JPEG preview. The local FFmpeg has Media Foundation/NVENC/QSV encoders; the shipped build must use an LGPL-compatible path (no GPL x264).
+14. **JPEG preview is CPU-bound** — the Agent encodes JPEG q75 at 15 fps from the 960×540 CPU capture path. This is intentionally a preview; the shared GPU texture is not yet fed into the encoder. Expect higher CPU on the Agent than the Host until H.264/GPU encode lands.
+15. **Manual link only** — the Agent must enter the Host IP and 6-digit code. mDNS discovery and reconnect are not implemented; the Host binds `0.0.0.0:47800` and Windows Firewall must allow it on a LAN.
 
 ## Next phase — finish Phase 4
 
-1. Wire the Host/Agent screens to `duocast-transport`: join by IP/code, show the approval dialog with device name + SAS, start/stop media.
-2. Encode the Host's captured screen to H.264 (Media Foundation / NVENC / QSV first; keep the GPL `libx264` path out of the shipped build) and feed the existing uni-stream framing.
-3. Add mDNS `_duocast._udp.local` discovery, manual `IP:port` fallback, reconnect backoff and keyframe requests.
+1. Replace the JPEG preview with H.264 (Media Foundation / NVENC / QSV first; keep the GPL `libx264` path out of the shipped build) and feed the existing uni-stream framing.
+2. Add mDNS `_duocast._udp.local` discovery, reconnect backoff, keyframe requests and the stats/bitrate loop.
+3. Feed the Agent's GPU shared texture or a hardware encoder surface directly so preview/encode do not drop back to CPU.
 4. Add monitor hotplug/source-lost recovery while the output stays alive.
 5. Keep the test-pattern and WASAPI paths for deterministic CI.
 6. Optional Phase 3 follow-up: match the Vulkan and D3D11 adapters by LUID and/or add a DX12 import so zero-copy is not Vulkan-only.

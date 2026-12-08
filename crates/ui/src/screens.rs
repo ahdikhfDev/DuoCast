@@ -4,6 +4,7 @@ use egui::{
     Align, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Stroke, StrokeKind, Vec2,
 };
 
+use duocast_core::ids::format_pair_code;
 use duocast_core::layout::LayoutPreset;
 use duocast_core::redact::redact_url;
 use duocast_core::scene::HOST_SOURCE_ID;
@@ -266,8 +267,16 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
 
             ui.add_space(14.0);
             widgets::section_heading(ui, "Sumber");
-            let host_index = app.scene.items.iter().position(|i| i.source_id == HOST_SOURCE_ID);
-            let agent_index = app.scene.items.iter().position(|i| i.source_id != HOST_SOURCE_ID);
+            let host_index = app
+                .scene
+                .items
+                .iter()
+                .position(|i| i.source_id == HOST_SOURCE_ID);
+            let agent_index = app
+                .scene
+                .items
+                .iter()
+                .position(|i| i.source_id != HOST_SOURCE_ID);
             let host_subtitle = match app.capture.as_ref() {
                 Some(engine) => format!(
                     "{} · {}×{}",
@@ -291,11 +300,17 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                 app.canvas.selected = host_index;
             }
             ui.add_space(4.0);
+            let agent_live = app.agent_remote_live();
+            let agent_subtitle = if agent_live {
+                "Agent live · JPEG preview".to_owned()
+            } else {
+                "Menunggu koneksi Agent".to_owned()
+            };
             if widgets::source_card(
                 ui,
                 "Laptop",
-                "Menunggu koneksi Agent",
-                false,
+                &agent_subtitle,
+                agent_live,
                 app.canvas.selected == agent_index,
                 theme::MUTED,
                 SourceIcon::Laptop,
@@ -308,13 +323,17 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
             ui.add_space(10.0);
             widgets::section_heading(ui, "Capture layar");
             if app.monitors.is_empty() {
-                ui.label(theme::muted("Capture layar Windows tersedia di build Windows."));
+                ui.label(theme::muted(
+                    "Capture layar Windows tersedia di build Windows.",
+                ));
             } else {
                 ui.add_enabled_ui(!app.capture_active(), |ui| {
                     let selected = app
                         .monitors
                         .get(app.selected_monitor)
-                        .map(|monitor| format!("{} · {}×{}", monitor.name, monitor.width, monitor.height))
+                        .map(|monitor| {
+                            format!("{} · {}×{}", monitor.name, monitor.width, monitor.height)
+                        })
                         .unwrap_or_else(|| "Tidak ada monitor".to_owned());
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("host_monitor")
@@ -325,7 +344,10 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                                     ui.selectable_value(
                                         &mut app.selected_monitor,
                                         monitor.index,
-                                        format!("{} · {}×{}", monitor.name, monitor.width, monitor.height),
+                                        format!(
+                                            "{} · {}×{}",
+                                            monitor.name, monitor.width, monitor.height
+                                        ),
                                     );
                                 }
                             });
@@ -355,9 +377,11 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                     }
                     if app.capture_stalled {
                         ui.label(
-                            egui::RichText::new("Frame tidak datang. Coba hentikan lalu mulai lagi.")
-                                .font(FontId::new(10.5, FontFamily::Proportional))
-                                .color(theme::WARNING),
+                            egui::RichText::new(
+                                "Frame tidak datang. Coba hentikan lalu mulai lagi.",
+                            )
+                            .font(FontId::new(10.5, FontFamily::Proportional))
+                            .color(theme::WARNING),
                         );
                     }
                 }
@@ -370,18 +394,90 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
-                    ui.label(theme::body("Kode 6 digit + QR"));
-                    ui.add_space(2.0);
-                    ui.label(theme::muted(
-                        "Transport QUIC dan persetujuan Host diaktifkan di Fase 4. UI pairing sudah disiapkan.",
-                    ));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        theme::chip(ui, "FASE 4", theme::WARNING, Color32::from_rgb(0x2A, 0x22, 0x13));
-                        ui.label(theme::muted("mdns · QUIC · relay"));
-                    });
+                    let host_info = app
+                        .host_link
+                        .as_ref()
+                        .map(|link| (link.room_id.clone(), link.pair_code.clone()));
+                    if let Some((room_id, pair_code)) = host_info {
+                        ui.label(theme::muted("Room"));
+                        ui.label(theme::mono(room_id));
+                        ui.add_space(3.0);
+                        ui.label(theme::muted("Kode pairing"));
+                        ui.label(egui::RichText::new(format_pair_code(&pair_code)).font(
+                            FontId::new(20.0, FontFamily::Name(theme::FAMILY_MONO_BOLD.into())),
+                        ));
+                        if let Some(addr) = app.host_listen_addr.clone() {
+                            ui.label(theme::muted(format!("UDP {addr}")));
+                        }
+                        ui.add_space(6.0);
+                        if let Some(pair) = app.pending_pair.clone() {
+                            ui.label(theme::body(format!("{} minta izin", pair.device)));
+                            ui.label(theme::muted(format!("{} · {}", pair.platform, pair.remote)));
+                            ui.label(theme::mono(format!("SAS {}", pair.sas)));
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(theme::small("Setujui"))
+                                            .fill(theme::ACCENT)
+                                            .stroke(Stroke::new(1.0, theme::ACCENT)),
+                                    )
+                                    .clicked()
+                                {
+                                    app.approve_pair(true);
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(theme::small("Tolak"))
+                                            .fill(theme::PANEL_3)
+                                            .stroke(Stroke::new(1.0, theme::LINE)),
+                                    )
+                                    .clicked()
+                                {
+                                    app.approve_pair(false);
+                                }
+                            });
+                        } else if app.agent_remote_live() {
+                            theme::chip(
+                                ui,
+                                "AGENT LIVE",
+                                theme::SUCCESS,
+                                Color32::from_rgb(0x12, 0x2A, 0x1F),
+                            );
+                        } else {
+                            ui.label(theme::muted("Menunggu Agent menyambung…"));
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add(
+                                egui::Button::new(theme::small("Hentikan pairing"))
+                                    .fill(theme::PANEL_3)
+                                    .stroke(Stroke::new(1.0, theme::LINE)),
+                            )
+                            .clicked()
+                        {
+                            app.stop_host_pairing();
+                        }
+                    } else {
+                        ui.label(theme::body("Bagikan alamat IP + kode ke laptop."));
+                        ui.add_space(2.0);
+                        ui.label(theme::muted(
+                            "Agent menyambung lewat QUIC UDP 47800. Persetujuan tetap di Host.",
+                        ));
+                        ui.add_space(6.0);
+                        if ui
+                            .add(
+                                egui::Button::new(theme::small("Mulai pairing"))
+                                    .fill(theme::ACCENT_SOFT)
+                                    .stroke(Stroke::new(1.0, theme::ACCENT)),
+                            )
+                            .clicked()
+                        {
+                            app.start_host_pairing();
+                        }
+                        ui.add_space(4.0);
+                        ui.label(theme::muted(app.link_status.clone()));
+                    }
                 });
-
         });
 }
 
@@ -722,6 +818,7 @@ pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
     let capture_live = app.capture_active();
     let sources = preview::CanvasSources {
         live: capture_live,
+        agent_live: app.agent_remote_live(),
         capture,
         program_texture: app.program_texture_id,
     };
@@ -784,7 +881,16 @@ pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                 Color32::from_rgb(0x12, 0x2A, 0x1F),
             );
         }
-        theme::chip(ui, "AGENT OFFLINE", theme::MUTED, theme::PANEL_2);
+        if app.agent_remote_live() {
+            theme::chip(
+                ui,
+                "AGENT LIVE",
+                theme::SUCCESS,
+                Color32::from_rgb(0x12, 0x2A, 0x1F),
+            );
+        } else {
+            theme::chip(ui, "AGENT OFFLINE", theme::MUTED, theme::PANEL_2);
+        }
         if let Some(index) = app.canvas.selected
             && let Some(item) = app.scene.items.get(index)
         {
@@ -1015,6 +1121,14 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
 
                 ui.add_space(12.0);
                 widgets::section_heading(ui, "Koneksi ke Host");
+                ui.label(theme::muted("Alamat Host (IP:port)"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.agent.host_addr)
+                        .font(FontId::new(13.0, FontFamily::Monospace))
+                        .desired_width(f32::INFINITY)
+                        .hint_text("192.168.1.10:47800"),
+                );
+                ui.add_space(4.0);
                 ui.label(theme::muted("Kode pairing"));
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut app.agent.code)
@@ -1028,25 +1142,45 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                     app.agent.code.retain(|c| c.is_ascii_digit() || c == ' ' || c == '-');
                 }
                 ui.add_space(4.0);
-                ui.label(theme::muted(format!("Relay: {}", app.config.network.relay_url)));
-                let can_connect = app.agent.code_is_valid();
-                let button = if can_connect {
-                    theme::accent_button("Sambung ke Host")
+                if app.agent_link.is_some() {
+                    if let Some(sas) = app.agent_link_sas.clone() {
+                        theme::chip(
+                            ui,
+                            "TERSAMBUNG",
+                            theme::SUCCESS,
+                            Color32::from_rgb(0x12, 0x2A, 0x1F),
+                        );
+                        ui.label(theme::mono(format!("SAS {sas}")));
+                    } else {
+                        theme::chip(
+                            ui,
+                            "MENYAMBUNG…",
+                            theme::WARNING,
+                            Color32::from_rgb(0x2A, 0x22, 0x13),
+                        );
+                    }
+                    ui.label(theme::muted(app.link_status.clone()));
+                    if ui.add(theme::accent_button("Putuskan")).clicked() {
+                        app.disconnect_agent();
+                    }
                 } else {
-                    egui::Button::new(theme::muted("Sambung ke Host"))
-                        .fill(theme::PANEL_3)
-                        .stroke(Stroke::new(1.0, theme::LINE))
-                        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                };
-                let connect = ui.add_enabled(can_connect, button);
-                if connect.clicked() {
-                    app.toast(
-                        "Transport QUIC dan pairing diaktifkan di Fase 4. Fondasi kripto dan protokol sudah lulus tes.",
-                        ToastKind::Info,
-                    );
-                }
-                if !can_connect {
-                    ui.label(theme::muted("Masukkan 6 digit kode dari Host."));
+                    let can_connect =
+                        app.agent.code_is_valid() && !app.agent.host_addr.trim().is_empty();
+                    let button = if can_connect {
+                        theme::accent_button("Sambung ke Host")
+                    } else {
+                        egui::Button::new(theme::muted("Sambung ke Host"))
+                            .fill(theme::PANEL_3)
+                            .stroke(Stroke::new(1.0, theme::LINE))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                    };
+                    if ui.add_enabled(can_connect, button).clicked() {
+                        app.connect_agent();
+                    }
+                    if !app.agent.code_is_valid() {
+                        ui.label(theme::muted("Masukkan 6 digit kode dari Host."));
+                    }
+                    ui.label(theme::muted("Relay (opsional): ".to_owned() + &app.config.network.relay_url));
                 }
 
                 ui.add_space(12.0);
@@ -1058,8 +1192,8 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                         ui.label(theme::heading("Yang sudah aktif"));
                         for line in [
                             "Model scene + layout 16:9",
-                            "Protokol kontrol v1 + kripto X25519",
-                            "Penyimpanan profil, scene, tujuan",
+                            "QUIC transport + pairing + SAS",
+                            "Zero-copy GPU capture + compositor",
                             "Test pattern video + tone 1 kHz",
                         ] {
                             ui.horizontal(|ui| {
@@ -1071,7 +1205,7 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
 
                 ui.add_space(10.0);
                 ui.label(theme::muted(
-                    "Capture layar dan transport masuk di Fase 2–4. Tidak ada frame yang dikirim sekarang.",
+                    "Frame dikirim sebagai JPEG preview setelah Host menyetujui; encoder H.264 menyusul.",
                 ));
             });
     });

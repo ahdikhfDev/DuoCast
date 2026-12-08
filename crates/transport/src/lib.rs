@@ -206,18 +206,26 @@ impl HostServer {
             )
             .await);
         }
-        if room_id != self.room.room_id {
+        if !room_id.is_empty() && room_id != self.room.room_id {
             return Err(reject(&mut send, "ROOM_NOT_FOUND", "room tidak cocok").await);
         }
         if pair_code != self.room.pair_code {
             warn!(room = %room_id, "wrong pairing code");
             return Err(reject(&mut send, "UNAUTHORIZED", "kode pairing salah").await);
         }
+        // A manual IP + code join has no room id yet; the Host supplies it in
+        // HelloAck so both sides use the same HKDF salt.
+        let effective_room = self.room.room_id.clone();
 
         let agent_public = decode_public_key(&pubkey)?;
         let host_key = KeyPair::generate();
         let shared = host_key.diffie_hellman(agent_public);
-        let keys = SessionKeys::derive(&room_id, host_key.public_bytes(), agent_public, shared)?;
+        let keys = SessionKeys::derive(
+            &effective_room,
+            host_key.public_bytes(),
+            agent_public,
+            shared,
+        )?;
         let sas = keys.sas();
 
         let hello_ack = ControlMessage::HelloAck {
@@ -225,6 +233,7 @@ impl HostServer {
             host_name: self.room.host_name.clone(),
             pubkey: host_key.public_base64(),
             sas: sas.clone(),
+            room_id: effective_room,
         };
         timeout(HANDSHAKE_TIMEOUT, write_plain(&mut send, &hello_ack))
             .await
@@ -318,19 +327,28 @@ impl AgentSession {
         let hello_ack = timeout(HANDSHAKE_TIMEOUT, read_plain(&mut recv))
             .await
             .map_err(|_| TransportError::Timeout("hello_ack"))??;
-        let (host_public, sas) = match hello_ack {
+        let (host_public, sas, effective_room) = match hello_ack {
             ControlMessage::HelloAck {
                 proto,
                 host_name: _,
                 pubkey,
                 sas,
+                room_id,
             } => {
                 if proto != PROTOCOL_VERSION {
                     return Err(TransportError::Pairing(format!(
                         "versi Host {proto}, Agent memakai {PROTOCOL_VERSION}"
                     )));
                 }
-                (decode_public_key(&pubkey)?, sas)
+                let room = if room_id.is_empty() {
+                    room.room_id.clone()
+                } else {
+                    room_id
+                };
+                if room.is_empty() {
+                    return Err(TransportError::Pairing("Host tidak memberi room".into()));
+                }
+                (decode_public_key(&pubkey)?, sas, room)
             }
             ControlMessage::Reject { code, message } => {
                 return Err(TransportError::Rejected { code, message });
@@ -343,8 +361,12 @@ impl AgentSession {
             }
         };
         let shared = agent_key.diffie_hellman(host_public);
-        let keys =
-            SessionKeys::derive(&room.room_id, host_public, agent_key.public_bytes(), shared)?;
+        let keys = SessionKeys::derive(
+            &effective_room,
+            host_public,
+            agent_key.public_bytes(),
+            shared,
+        )?;
         let computed_sas = keys.sas();
         if computed_sas != sas {
             return Err(TransportError::Pairing("SAS Host tidak cocok".into()));
@@ -771,6 +793,20 @@ mod tests {
             .expect("bye timeout")
             .expect("bye");
         assert!(matches!(bye, ControlMessage::Bye { .. }));
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn code_only_join_uses_host_room() {
+        let (server, mut room) = server(true);
+        room.room_id.clear();
+        let addr = server.local_addr().expect("addr");
+        let (host, agent) = tokio::try_join!(
+            server.accept(),
+            AgentSession::connect(addr, room, "Laptop-Test", "windows")
+        )
+        .expect("pair");
+        assert_eq!(host.sas(), agent.sas());
         server.close();
     }
 

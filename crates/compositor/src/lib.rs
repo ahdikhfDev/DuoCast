@@ -399,6 +399,42 @@ impl Compositor {
         }
     }
 
+    /// Replace the laptop source with a decoded remote frame.
+    pub fn update_agent_frame(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
+            return;
+        }
+        if width == self.agent.width && height == self.agent.height {
+            self.agent.upload(&self.queue, rgba);
+        } else {
+            self.agent = create_source(
+                &self.device,
+                &self.queue,
+                &self.bind_group_layout,
+                &self.sampler,
+                width,
+                height,
+                rgba,
+                "agent-live",
+            );
+        }
+    }
+
+    /// Restore the laptop placeholder after a remote session ends.
+    pub fn reset_agent(&mut self) {
+        let pixels = agent_placeholder(960, 540);
+        self.agent = create_source(
+            &self.device,
+            &self.queue,
+            &self.bind_group_layout,
+            &self.sampler,
+            960,
+            540,
+            &pixels,
+            "agent-placeholder",
+        );
+    }
+
     /// Animate the synthetic host source when capture is off. Call at preview
     /// cadence (10–30 Hz) to keep CPU cost low.
     pub fn update_test_pattern(&mut self, time: std::time::Duration) {

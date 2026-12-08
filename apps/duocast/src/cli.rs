@@ -54,6 +54,10 @@ pub struct Cli {
     #[arg(long, value_name = "PNG", hide = true)]
     pub screenshot: Option<PathBuf>,
 
+    /// Development helper: frames to render before the screenshot.
+    #[arg(long, value_name = "N", hide = true, default_value_t = 40)]
+    pub screenshot_frames: u64,
+
     /// Development helper: open the settings dialog on launch.
     #[arg(long, hide = true)]
     pub open_settings: bool,
@@ -85,6 +89,18 @@ pub struct Cli {
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,
+
+    /// Development helper: start Host pairing on launch.
+    #[arg(long, hide = true)]
+    pub host_pairing: bool,
+
+    /// Development helper: approve pairing requests automatically.
+    #[arg(long, hide = true)]
+    pub auto_approve: bool,
+
+    /// Development helper: connect the Agent to this Host address on launch.
+    #[arg(long, value_name = "ADDR", hide = true)]
+    pub join_host: Option<String>,
 }
 
 impl Cli {
