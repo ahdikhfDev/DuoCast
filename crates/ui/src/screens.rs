@@ -719,14 +719,19 @@ pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
         })
     });
     let ui_fps = app.ui_fps();
+    let capture_live = app.capture_active();
+    let sources = preview::CanvasSources {
+        live: capture_live,
+        capture,
+        program_texture: app.program_texture_id,
+    };
     let outcome = preview::program_canvas(
         ui,
         &mut app.scene,
         &mut app.canvas,
         app.now,
         ui_fps,
-        capture,
-        app.program_texture_id,
+        sources,
     );
     if outcome.commit {
         app.mark_scene_dirty();
@@ -745,14 +750,27 @@ pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
             } else {
                 theme::chip(
                     ui,
-                    "LIVE CAPTURE",
+                    if app.capture_shared {
+                        "LIVE CAPTURE · GPU"
+                    } else {
+                        "LIVE CAPTURE"
+                    },
                     theme::SUCCESS,
                     Color32::from_rgb(0x12, 0x2A, 0x1F),
                 );
             }
             if let Some(engine) = app.capture.as_ref() {
+                let suffix = if app.capture_fps > 0.0 {
+                    format!(
+                        " · {:.0} fps {}",
+                        app.capture_fps,
+                        if app.capture_shared { "GPU" } else { "CPU" }
+                    )
+                } else {
+                    String::new()
+                };
                 ui.label(theme::muted(format!(
-                    "{} · {}×{}",
+                    "{} · {}×{}{suffix}",
                     engine.monitor().name,
                     engine.monitor().width,
                     engine.monitor().height
@@ -821,7 +839,11 @@ pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                 widgets::separator_vertical(ui);
                 ui.label(theme::muted("Source"));
                 ui.label(theme::mono(if app.capture_active() {
-                    "WGC · live"
+                    if app.capture_shared {
+                        "WGC · shared"
+                    } else {
+                        "WGC · live"
+                    }
                 } else {
                     "test pattern"
                 }));
@@ -898,7 +920,12 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                     .capture_frame_size
                     .map(|(width, height)| width as f32 / height as f32)
                     .unwrap_or(16.0 / 9.0);
-                preview::source_preview(ui, aspect, app.now, false, app.capture_texture.as_ref());
+                let source_texture = app
+                    .capture_texture
+                    .as_ref()
+                    .map(|texture| texture.id())
+                    .or_else(|| app.shared_source_texture());
+                preview::source_preview(ui, aspect, app.now, false, source_texture);
             });
 
         columns[0].add_space(8.0);

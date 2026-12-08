@@ -11,7 +11,8 @@
 ## What works today
 
 - **Native desktop shell** — Rust 2024, `egui` + `eframe` + `wgpu`, Indonesian UI, bundled Inter + JetBrains Mono, dark studio theme from the planning docs.
-- **Windows screen capture** — Windows Graphics Capture (WGC) for a monitor, D3D11 staging path, cursor capture and DPI-aware monitor sizes. Capture starts only after the user presses **Mulai capture**.
+- **Windows screen capture** — Windows Graphics Capture (WGC) for a monitor, cursor capture and DPI-aware monitor sizes. Capture starts only after the user presses **Mulai capture**.
+- **Zero-copy capture on Vulkan** — WGC writes a 3-slot ring of 1920×1080 D3D11 shared textures; the wgpu compositor imports the NT handles and samples them directly. D3D11 event queries and wgpu submission callbacks keep producer and consumer from overwriting a slot in use. Other backends fall back to the 960×540 CPU path.
 - **GPU compositor** — a wgpu render pass composites host + laptop sources into a 1920×1080 program texture with z-order, contain/cover, crop, rotation and opacity. The preview samples that same texture through egui-wgpu, so it is not recomposited on the CPU.
 - **Live system audio meters** — WASAPI microphone + default-render loopback, peak meters mapped to a −60…0 dB scale. The lab capture showed the system meter moving while audio played.
 - **Host studio** — scene presets (side-by-side, PiP, focus host/laptop, stack), program canvas, drag/resize with 8 px snap, safe-area guides, keyboard shortcuts, audio mixer with gain/mute/limiter, output management, recording settings and a live status strip.
@@ -20,7 +21,7 @@
 - **Local-first storage** — SQLite schema + migrations, profiles/scenes/destinations, session history and settings. Stream keys go to the OS keychain only, never SQLite/TOML/logs.
 - **Deterministic test source** — SMPTE-style bars, moving box, A/V sync flash, timecode and a 1 kHz beep every second, all generated in code.
 - **Operational hygiene** — config repair with backup, atomic saves, single-instance lock, rolling JSON logs, redacted diagnostics, `--no-ui` headless checks and a development screenshot flag.
-- **Quality gates** — 110 unit/property/GPU tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
+- **Quality gates** — 112 unit/property/GPU tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
 
 ![Role picker](docs/screenshots/role-select.png)
 
@@ -29,13 +30,13 @@
 These are intentional Phase 3+ items, not hidden stubs:
 
 - macOS ScreenCaptureKit and Linux PipeWire/X11 capture.
-- Native-resolution shared-texture capture: WGC frames still cross a 960×540 CPU staging buffer before the GPU upload.
+- Shared-texture import on DX12/non-Vulkan backends; those machines currently use the 960×540 CPU fallback.
 - QUIC transport, mDNS discovery, relay server and reconnection.
 - H.264/Opus encode/decode, jitter buffer and A/V clock sync.
 - RTMP muxing, fan-out, recording and connection tests.
 - macOS/Linux runtime verification, installers, code signing and auto-update.
 
-Compositing is GPU-only, but Windows capture still reads each WGC frame back through a 960×540 staging texture and uploads it once. WGC is update-driven; the lab measured ~40 fps with a synthetic full-screen animation at a 16 ms throttle, so 60 fps is not yet claimed. A real game/video benchmark is part of the next phase.
+Compositing is GPU-only and Windows capture imports native 1920×1080 shared textures on Vulkan. In an 8-second Tk animation benchmark the app used 14.6–15.6% of one core with shared textures versus 29.3–29.7% with the CPU fallback; both captured at 45.8–48.2 fps because WGC/source updates were the bottleneck. 60 fps is not yet claimed and a real game/video benchmark is still part of the next phase.
 
 The **Go Live** and **Sambung ke Host** buttons explain which phase owns the missing behavior. No media is sent anywhere in this build.
 
@@ -54,6 +55,9 @@ cargo run -p duocast -- --no-ui --data-dir ./tmp/duocast-check
 
 # Phase 2 capture check: primary monitor + WASAPI levels for ~2 seconds
 cargo run -p duocast -- --capture-test --capture-save ./tmp/capture.png
+
+# Phase 3 zero-copy check: shared D3D11 → wgpu, composited readback
+cargo run -p duocast -- --shared-capture-test --shared-capture-save ./tmp/shared-frame.png
 
 # Redacted diagnostics
 cargo run -p duocast -- --diagnostics
@@ -89,7 +93,7 @@ docs/               planning baseline + implementation status
 assets/             DuoCast icon, bundled fonts and licenses
 ```
 
-The design follows the planning set's separation: capture → compose → one encode → RTMP fan-out. Windows capture currently uploads one 960×540 frame into the compositor; the GPU then composes the 1920×1080 program texture that the preview reads. Importing the WGC shared texture directly is the remaining Phase 3 performance follow-up. The UI never invents a live state; phases are surfaced in the interface and in [IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
+The design follows the planning set's separation: capture → compose → one encode → RTMP fan-out. On Windows/Vulkan, WGC frames stay on the GPU and feed the compositor through a shared-texture ring; when the backend or adapter cannot import them, the app falls back to one 960×540 upload per frame. The GPU then composes the 1920×1080 program texture that the preview reads. The UI never invents a live state; phases are surfaced in the interface and in [IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
 
 ## Documentation
 

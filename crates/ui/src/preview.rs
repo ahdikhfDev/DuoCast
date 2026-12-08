@@ -41,15 +41,25 @@ pub struct CanvasOutcome {
     pub commit: bool,
 }
 
+pub struct CanvasSources<'a> {
+    pub live: bool,
+    pub capture: Option<(&'a egui::TextureHandle, Size)>,
+    pub program_texture: Option<egui::TextureId>,
+}
+
 pub fn program_canvas(
     ui: &mut Ui,
     scene: &mut Scene,
     state: &mut CanvasState,
     time: f64,
     fps: f32,
-    capture: Option<(&egui::TextureHandle, Size)>,
-    program_texture: Option<egui::TextureId>,
+    sources: CanvasSources<'_>,
 ) -> CanvasOutcome {
+    let CanvasSources {
+        live,
+        capture,
+        program_texture,
+    } = sources;
     let avail = ui.available_size();
     let max_w = avail.x.max(320.0);
     let max_h = (avail.y - 4.0).max(200.0);
@@ -146,7 +156,7 @@ pub fn program_canvas(
 
             // Small source label, drawn last so it sits above the video.
             let label = if item.source_id == HOST_SOURCE_ID {
-                if capture.is_some() {
+                if live {
                     "HOST · LIVE CAPTURE"
                 } else {
                     "HOST · TEST PATTERN"
@@ -520,7 +530,7 @@ pub fn source_preview(
     aspect: f32,
     time: f64,
     remote: bool,
-    capture: Option<&egui::TextureHandle>,
+    capture: Option<egui::TextureId>,
 ) -> Rect {
     let width = ui.available_width();
     let height = width / aspect.max(0.1);
@@ -529,7 +539,7 @@ pub fn source_preview(
     p.rect_filled(rect, CornerRadius::same(6), Color32::BLACK);
     if let Some(texture) = capture {
         p.image(
-            texture.id(),
+            texture,
             rect.shrink(1.0),
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,

@@ -70,6 +70,14 @@ pub struct Cli {
     #[arg(long, value_name = "PNG")]
     pub capture_save: Option<PathBuf>,
 
+    /// Development helper: prove WGC → D3D11 shared texture → wgpu compositor.
+    #[arg(long, hide = true)]
+    pub shared_capture_test: bool,
+
+    /// Save the composited shared-capture frame to a PNG.
+    #[arg(long, value_name = "PNG", hide = true)]
+    pub shared_capture_save: Option<PathBuf>,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,

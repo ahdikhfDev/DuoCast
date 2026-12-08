@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 duocast-capture.workspace = true
+duocast-compositor.workspace = true
 duocast-core.workspace = true
 duocast-protocol.workspace = true
 duocast-storage.workspace = true
@@ -26,4 +27,6 @@ tracing-appender.workspace = true
 eframe.workspace = true
 egui.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
+wgpu.workspace = true
+pollster = "1.0"
 fs2 = "0.4"

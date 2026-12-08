@@ -68,9 +68,12 @@ Scene {
 
 - `crates/compositor` menjalankan satu render pass ke `program_texture` 1920×1080; source host/agent adalah tekstur terpisah dengan bind group masing-masing.
 - Preview memakai `egui_wgpu::Renderer::register_native_texture`, bukan paint callback, dan tidak melakukan komposisi kedua atau readback tambahan.
-- Capture Windows masih melewati CPU: WGC → D3D11 staging → RGBA 960×540 → `queue.write_texture`. Impor shared `ID3D11Texture2D` ke wgpu adalah follow-up.
+- Capture Windows memakai ring 3 tekstur D3D11 `SHARED_NTHANDLE` 1920×1080. WGC menyalin frame ke slot, menunggu event query D3D11, lalu Vulkan mengimpor handle lewat `texture_from_d3d11_shared_handle`; tidak ada readback CPU pada jalur ini.
+- Slot yang sudah dipakai preview dilepas lagi lewat `on_submitted_work_done`, jadi capture tidak menimpa tekstur yang masih dibaca GPU.
+- Jika backend bukan Vulkan atau adapter Vulkan berbeda dari adapter D3D11, import gagal dan capture otomatis restart memakai staging RGBA 960×540 (fallback, bukan jalur utama).
 - Format program saat ini `Rgba8Unorm` (bukan `Rgba8UnormSrgb`) agar byte sRGB dari capture lewat tanpa konversi gamma ganda di preview. Evaluasi ulang saat encoder/NV12 masuk.
 - Cover di-clip dengan scissor per item; contain dan gap preset dibiarkan hitam. Ketiganya diverifikasi lewat readback GPU di `crates/compositor`.
+- Benchmark Tk animation: capture 45.8–48.2 fps (source-bound), CPU app 14.6–15.6% vs 29.3–29.7% of one core untuk jalur CPU. 60 fps belum diklaim.
 - Frame pacing masih mengikuti repaint egui (16 ms); scheduler komposisi/encoder tetap tugas Phase 6.
 
 ## Scaling and sharpness

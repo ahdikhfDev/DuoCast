@@ -4,9 +4,12 @@
 //! and RTMP encoding appear in later phases; the UI labels that boundary instead of
 //! pretending a stream is running.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use duocast_capture::{AudioLevels, CaptureEngine, CaptureStatus, MonitorInfo};
+use duocast_capture::{
+    AudioLevels, CaptureEngine, CaptureStatus, MonitorInfo, SharedFrame, SharedTextureInfo,
+};
 use duocast_compositor::Compositor;
 use duocast_core::config::Config;
 use duocast_core::error::UiError;
@@ -120,6 +123,15 @@ pub struct DuoCastApp {
     pub monitors: Vec<MonitorInfo>,
     pub selected_monitor: usize,
     pub capture_stalled: bool,
+    pub capture_shared: bool,
+    pub shared_imported: bool,
+    pub shared_key: Option<(isize, u32, u32)>,
+    pub active_shared_slot: Option<usize>,
+    pub last_shared_sequence: u64,
+    pub shared_texture_ids: Vec<egui::TextureId>,
+    pub capture_fps: f32,
+    pub capture_stats_at: Instant,
+    pub capture_stats_sequence: u64,
     pub gpu: Option<eframe::egui_wgpu::RenderState>,
     pub compositor: Option<Compositor>,
     pub program_texture_id: Option<egui::TextureId>,
@@ -184,6 +196,15 @@ impl DuoCastApp {
             monitors: CaptureEngine::list_monitors(),
             selected_monitor: 0,
             capture_stalled: false,
+            capture_shared: false,
+            shared_imported: false,
+            shared_key: None,
+            active_shared_slot: None,
+            last_shared_sequence: 0,
+            shared_texture_ids: Vec::new(),
+            capture_fps: 0.0,
+            capture_stats_at: Instant::now(),
+            capture_stats_sequence: 0,
             gpu: cc.wgpu_render_state.clone(),
             compositor: None,
             program_texture_id: None,
@@ -325,6 +346,13 @@ impl DuoCastApp {
             tracing::warn!("wgpu render state unavailable; using vector preview");
             return;
         };
+        let adapter = gpu.adapter.get_info();
+        tracing::info!(
+            name = %adapter.name,
+            backend = ?adapter.backend,
+            device_type = ?adapter.device_type,
+            "wgpu adapter selected"
+        );
         match Compositor::new(&gpu.device, &gpu.queue, self.scene.canvas) {
             Ok(mut compositor) => {
                 compositor.render(&self.scene);
@@ -398,6 +426,10 @@ impl DuoCastApp {
     }
 
     pub fn start_capture(&mut self) {
+        self.start_capture_mode(true);
+    }
+
+    fn start_capture_mode(&mut self, allow_shared: bool) {
         self.stop_capture();
         if self.monitors.is_empty() {
             self.set_error(UiError::new(
@@ -406,15 +438,39 @@ impl DuoCastApp {
             ));
             return;
         }
-        match CaptureEngine::start(self.selected_monitor, true, true) {
+        let force_cpu = std::env::var_os("DUOCAST_FORCE_CPU_CAPTURE").is_some();
+        let use_shared = allow_shared
+            && !force_cpu
+            && self
+                .compositor
+                .as_ref()
+                .is_some_and(|compositor| compositor.supports_shared_host_texture());
+        let started = if use_shared {
+            CaptureEngine::start_shared(self.selected_monitor, true, true)
+        } else {
+            CaptureEngine::start(self.selected_monitor, true, true)
+        };
+        match started {
             Ok(engine) => {
                 self.capture = Some(engine);
                 self.capture_texture = None;
                 self.capture_frame_size = None;
                 self.last_capture_sequence = 0;
                 self.capture_stalled = false;
+                self.capture_shared = use_shared;
+                self.shared_imported = false;
+                self.shared_key = None;
+                self.active_shared_slot = None;
+                self.last_shared_sequence = 0;
+                self.capture_fps = 0.0;
+                self.capture_stats_at = Instant::now();
+                self.capture_stats_sequence = 0;
                 self.toast(
-                    "Capture layar dimulai. Cek preview dan meter audio.",
+                    if use_shared {
+                        "Capture layar dimulai (GPU shared texture). Cek preview dan meter audio."
+                    } else {
+                        "Capture layar dimulai. Cek preview dan meter audio."
+                    },
                     ToastKind::Success,
                 );
             }
@@ -425,6 +481,10 @@ impl DuoCastApp {
     }
 
     pub fn stop_capture(&mut self) {
+        self.free_shared_views();
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.clear_shared_host();
+        }
         if let Some(mut engine) = self.capture.take() {
             engine.stop();
             self.toast("Capture layar dihentikan.", ToastKind::Info);
@@ -433,7 +493,47 @@ impl DuoCastApp {
         self.capture_frame_size = None;
         self.last_capture_sequence = 0;
         self.capture_stalled = false;
+        self.capture_shared = false;
+        self.shared_imported = false;
+        self.shared_key = None;
+        self.active_shared_slot = None;
+        self.last_shared_sequence = 0;
+        self.capture_fps = 0.0;
+        self.capture_stats_at = Instant::now();
+        self.capture_stats_sequence = 0;
         self.audio_levels = AudioLevels::default();
+    }
+
+    fn free_shared_views(&mut self) {
+        let ids = std::mem::take(&mut self.shared_texture_ids);
+        if let Some(gpu) = self.gpu.as_ref() {
+            for id in ids {
+                gpu.renderer.write().free_texture(&id);
+            }
+        }
+    }
+
+    fn register_shared_views(&mut self, slots: usize) {
+        self.free_shared_views();
+        let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_ref()) else {
+            return;
+        };
+        let mut ids = Vec::with_capacity(slots);
+        for slot in 0..slots {
+            if let Some(view) = compositor.shared_host_view(slot) {
+                ids.push(gpu.renderer.write().register_native_texture(
+                    &gpu.device,
+                    view,
+                    eframe::wgpu::FilterMode::Linear,
+                ));
+            }
+        }
+        self.shared_texture_ids = ids;
+    }
+
+    pub fn shared_source_texture(&self) -> Option<egui::TextureId> {
+        self.active_shared_slot
+            .and_then(|slot| self.shared_texture_ids.get(slot).copied())
     }
 
     fn sync_capture(&mut self, ctx: &egui::Context) {
@@ -444,6 +544,10 @@ impl DuoCastApp {
         let levels = engine.audio_levels();
         let frame = engine.latest_frame();
         let monitor_name = engine.monitor().name.clone();
+        let shared = engine.is_shared();
+        let shared_textures = engine.shared_textures();
+        let shared_frame = engine.latest_shared_frame();
+        let slot_flags = engine.shared_slot_flags();
         self.audio_levels = levels;
 
         match status {
@@ -471,6 +575,11 @@ impl DuoCastApp {
             CaptureStatus::Starting | CaptureStatus::Running => {
                 self.capture_stalled = false;
             }
+        }
+
+        if shared {
+            self.sync_shared_capture(shared_textures, shared_frame, slot_flags);
+            return;
         }
 
         let Some(frame) = frame else {
@@ -504,6 +613,103 @@ impl DuoCastApp {
             compositor.update_host_frame(frame.width, frame.height, &frame.rgba);
         }
         self.last_capture_sequence = frame.sequence;
+        self.update_capture_rate(frame.sequence, "cpu");
+    }
+
+    fn update_capture_rate(&mut self, sequence: u64, mode: &'static str) {
+        let elapsed = self.capture_stats_at.elapsed();
+        if elapsed < Duration::from_secs(2) {
+            return;
+        }
+        let frames = sequence.saturating_sub(self.capture_stats_sequence);
+        self.capture_fps = frames as f32 / elapsed.as_secs_f32();
+        tracing::info!(fps = self.capture_fps, sequence, mode, "capture rate");
+        self.capture_stats_at = Instant::now();
+        self.capture_stats_sequence = sequence;
+    }
+
+    fn sync_shared_capture(
+        &mut self,
+        textures: Vec<SharedTextureInfo>,
+        frame: Option<SharedFrame>,
+        slot_flags: Arc<Vec<std::sync::atomic::AtomicBool>>,
+    ) {
+        if textures.is_empty() {
+            return;
+        }
+        let key = textures
+            .first()
+            .map(|info| (info.handle, info.width, info.height));
+        if !self.shared_imported || self.shared_key != key {
+            let Some(compositor) = self.compositor.as_mut() else {
+                return;
+            };
+            let gpu_textures: Vec<duocast_compositor::SharedHostTexture> = textures
+                .iter()
+                .map(|info| duocast_compositor::SharedHostTexture {
+                    handle: info.handle,
+                    width: info.width,
+                    height: info.height,
+                })
+                .collect();
+            let result = compositor.import_shared_host(&gpu_textures);
+            match result {
+                Ok(()) => {
+                    self.shared_imported = true;
+                    self.shared_key = key;
+                    self.active_shared_slot = None;
+                    self.last_shared_sequence = 0;
+                    self.capture_frame_size =
+                        textures.first().map(|info| (info.width, info.height));
+                    self.register_shared_views(textures.len());
+                    tracing::info!(
+                        slots = textures.len(),
+                        width = textures[0].width,
+                        height = textures[0].height,
+                        "shared capture textures imported into wgpu"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "shared capture import failed; using CPU preview");
+                    self.stop_capture();
+                    self.start_capture_mode(false);
+                    return;
+                }
+            }
+        }
+
+        let Some(frame) = frame else {
+            return;
+        };
+        if !self.shared_imported || frame.sequence == self.last_shared_sequence {
+            return;
+        }
+        let previous = self.active_shared_slot.replace(frame.slot);
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.select_shared_host(frame.slot);
+        }
+        self.last_shared_sequence = frame.sequence;
+        if let Some((width, height)) = textures
+            .get(frame.slot)
+            .map(|info| (info.width, info.height))
+        {
+            self.capture_frame_size = Some((width, height));
+        }
+
+        self.update_capture_rate(frame.sequence, "shared");
+
+        // The previous slot is free once the compositor render that sampled it
+        // has finished on the GPU. Until then the capture thread leaves it alone.
+        if let (Some(previous), Some(gpu)) = (
+            previous.filter(|slot| *slot != frame.slot),
+            self.gpu.as_ref(),
+        ) {
+            gpu.queue.on_submitted_work_done(move || {
+                if let Some(flag) = slot_flags.get(previous) {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+        }
     }
 
     pub fn open_destination_editor(&mut self, destination: Option<&Destination>) {

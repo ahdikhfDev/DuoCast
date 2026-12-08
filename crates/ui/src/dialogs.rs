@@ -749,12 +749,17 @@ pub fn preview_window(app: &mut DuoCastApp, ctx: &egui::Context) {
             ui.columns(2, |columns| {
                 columns[0].label(theme::heading("Host · test pattern"));
                 columns[0].add_space(4.0);
+                let source_texture = app
+                    .capture_texture
+                    .as_ref()
+                    .map(|texture| texture.id())
+                    .or_else(|| app.shared_source_texture());
                 preview::source_preview(
                     &mut columns[0],
                     16.0 / 9.0,
                     app.now,
                     false,
-                    app.capture_texture.as_ref(),
+                    source_texture,
                 );
                 columns[0].add_space(4.0);
                 columns[0].label(theme::muted("1920×1080 · 60 fps · warna bars + tone 1 kHz"));

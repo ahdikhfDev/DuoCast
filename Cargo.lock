@@ -1185,6 +1185,7 @@ dependencies = [
  "anyhow",
  "clap",
  "duocast-capture",
+ "duocast-compositor",
  "duocast-core",
  "duocast-protocol",
  "duocast-storage",
@@ -1193,10 +1194,12 @@ dependencies = [
  "egui",
  "fs2",
  "image",
+ "pollster",
  "serde_json",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "wgpu",
 ]
 
 [[package]]
@@ -1217,7 +1220,10 @@ dependencies = [
  "duocast-core",
  "pollster",
  "thiserror 2.0.21",
+ "tracing",
  "wgpu",
+ "wgpu-hal",
+ "windows",
 ]
 
 [[package]]

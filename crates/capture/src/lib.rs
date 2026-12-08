@@ -32,6 +32,25 @@ pub struct FrameData {
     pub sequence: u64,
 }
 
+/// Number of D3D11 textures in the shared ring. Three slots give the GPU time
+/// to finish reading one while the next frame is copied.
+pub const SHARED_TEXTURE_SLOTS: usize = 3;
+
+/// One D3D11 NT shared handle owned by the capture engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedTextureInfo {
+    pub handle: isize,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Index and sequence of the most recent shared frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedFrame {
+    pub slot: usize,
+    pub sequence: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AudioLevels {
     pub mic: f32,
@@ -78,15 +97,26 @@ struct VideoShared {
     last_frame: std::sync::Mutex<Option<Instant>>,
     error: std::sync::Mutex<Option<CaptureError>>,
     running: std::sync::atomic::AtomicBool,
+    shared_textures: std::sync::Mutex<Vec<SharedTextureInfo>>,
+    shared_frame: std::sync::Mutex<Option<SharedFrame>>,
+    slot_free: Arc<Vec<std::sync::atomic::AtomicBool>>,
 }
 
 impl VideoShared {
-    fn new() -> Self {
+    fn new(shared_mode: bool) -> Self {
+        let slots = if shared_mode { SHARED_TEXTURE_SLOTS } else { 0 };
         Self {
             latest: std::sync::Mutex::new(None),
             last_frame: std::sync::Mutex::new(None),
             error: std::sync::Mutex::new(None),
             running: std::sync::atomic::AtomicBool::new(true),
+            shared_textures: std::sync::Mutex::new(Vec::new()),
+            shared_frame: std::sync::Mutex::new(None),
+            slot_free: Arc::new(
+                (0..slots)
+                    .map(|_| std::sync::atomic::AtomicBool::new(true))
+                    .collect(),
+            ),
         }
     }
 
@@ -94,6 +124,33 @@ impl VideoShared {
         let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         *latest = Some(Arc::new(frame));
         *self.last_frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    fn publish_shared_textures(&self, textures: Vec<SharedTextureInfo>) {
+        *self
+            .shared_textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = textures;
+    }
+
+    fn publish_shared(&self, frame: SharedFrame) {
+        *self.shared_frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+        *self.last_frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    fn shared_textures(&self) -> Vec<SharedTextureInfo> {
+        self.shared_textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn shared_frame(&self) -> Option<SharedFrame> {
+        *self.shared_frame.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn slot_flags(&self) -> Arc<Vec<std::sync::atomic::AtomicBool>> {
+        Arc::clone(&self.slot_free)
     }
 
     fn fail(&self, error: CaptureError) {
@@ -183,6 +240,8 @@ pub struct CaptureEngine {
     video_thread: Option<std::thread::JoinHandle<()>>,
     audio_threads: Vec<std::thread::JoinHandle<()>>,
     monitor: MonitorInfo,
+    shared_mode: bool,
+    slot_free: Arc<Vec<std::sync::atomic::AtomicBool>>,
 }
 
 impl CaptureEngine {
@@ -194,6 +253,26 @@ impl CaptureEngine {
         monitor_index: usize,
         with_microphone: bool,
         with_system_audio: bool,
+    ) -> Result<Self, CaptureError> {
+        Self::start_with(monitor_index, with_microphone, with_system_audio, false)
+    }
+
+    /// Start capture with a D3D11 shared-texture ring instead of the CPU RGBA
+    /// readback. The caller imports the handles into wgpu and must release each
+    /// slot after the GPU is done reading it.
+    pub fn start_shared(
+        monitor_index: usize,
+        with_microphone: bool,
+        with_system_audio: bool,
+    ) -> Result<Self, CaptureError> {
+        Self::start_with(monitor_index, with_microphone, with_system_audio, true)
+    }
+
+    fn start_with(
+        monitor_index: usize,
+        with_microphone: bool,
+        with_system_audio: bool,
+        shared_mode: bool,
     ) -> Result<Self, CaptureError> {
         let monitors = Self::list_monitors();
         let monitor = monitors
@@ -207,9 +286,10 @@ impl CaptureEngine {
                 )
             })?;
 
-        let video = Arc::new(VideoShared::new());
+        let video = Arc::new(VideoShared::new(shared_mode));
         let audio = Arc::new(AudioShared::new());
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slot_free = video.slot_flags();
 
         let video_thread = {
             let video = Arc::clone(&video);
@@ -217,7 +297,7 @@ impl CaptureEngine {
             let index = monitor.index;
             std::thread::Builder::new()
                 .name("duocast-capture".into())
-                .spawn(move || platform::run_video(index, video, stop))
+                .spawn(move || platform::run_video(index, video, stop, shared_mode))
                 .map_err(|err| {
                     CaptureError::new(
                         ErrorCode::Internal,
@@ -246,6 +326,7 @@ impl CaptureEngine {
             height = monitor.height,
             microphone = with_microphone,
             system_audio = with_system_audio,
+            shared_textures = shared_mode,
             "capture started"
         );
 
@@ -256,6 +337,8 @@ impl CaptureEngine {
             video_thread: Some(video_thread),
             audio_threads,
             monitor,
+            shared_mode,
+            slot_free,
         })
     }
 
@@ -269,6 +352,24 @@ impl CaptureEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared_mode
+    }
+
+    pub fn shared_textures(&self) -> Vec<SharedTextureInfo> {
+        self.video.shared_textures()
+    }
+
+    pub fn latest_shared_frame(&self) -> Option<SharedFrame> {
+        self.video.shared_frame()
+    }
+
+    /// Slots become `false` when the capture thread writes them and must be set
+    /// back to `true` by the consumer after the GPU finished sampling them.
+    pub fn shared_slot_flags(&self) -> Arc<Vec<std::sync::atomic::AtomicBool>> {
+        Arc::clone(&self.slot_free)
     }
 
     pub fn audio_levels(&self) -> AudioLevels {
@@ -386,6 +487,7 @@ mod platform {
         _monitor_index: usize,
         video: Arc<VideoShared>,
         _stop: Arc<std::sync::atomic::AtomicBool>,
+        _shared_mode: bool,
     ) {
         video.fail(CaptureError::unsupported(std::env::consts::OS));
     }
@@ -417,7 +519,7 @@ mod tests {
 
     #[test]
     fn status_starts_then_runs_when_a_frame_arrives() {
-        let video = VideoShared::new();
+        let video = VideoShared::new(false);
         assert_eq!(video.status(), CaptureStatus::Starting);
         video.publish(FrameData {
             width: 2,
@@ -447,8 +549,26 @@ mod tests {
     }
 
     #[test]
+    fn shared_frame_updates_status_and_slot_flags() {
+        let video = VideoShared::new(true);
+        assert_eq!(video.slot_flags().len(), SHARED_TEXTURE_SLOTS);
+        video.publish_shared(SharedFrame {
+            slot: 2,
+            sequence: 7,
+        });
+        assert_eq!(video.status(), CaptureStatus::Running);
+        assert_eq!(
+            video.shared_frame(),
+            Some(SharedFrame {
+                slot: 2,
+                sequence: 7
+            })
+        );
+    }
+
+    #[test]
     fn failure_is_a_stable_error_status() {
-        let video = VideoShared::new();
+        let video = VideoShared::new(false);
         video.fail(CaptureError::new(ErrorCode::CaptureSourceLost, "gone"));
         assert!(matches!(
             video.status(),

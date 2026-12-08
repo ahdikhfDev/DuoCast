@@ -24,6 +24,28 @@ pub const PROGRAM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub enum CompositorError {
     #[error("program texture tidak bisa dibuat: {0}")]
     Pipeline(String),
+    #[error("shared texture hanya didukung di backend Vulkan Windows")]
+    SharedUnsupported,
+    #[error("shared texture gagal diimpor: {0}")]
+    SharedImport(String),
+}
+
+/// One slot of the capture engine's D3D11 shared-texture ring.
+///
+/// The handle stays owned by the capture engine; the compositor only imports it
+/// into wgpu and never closes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedHostTexture {
+    pub handle: isize,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy)]
+enum SourceRef {
+    Host,
+    Agent,
+    SharedHost(usize),
 }
 
 #[repr(C)]
@@ -59,7 +81,8 @@ impl Vertex {
 }
 
 struct SourceTexture {
-    texture: wgpu::Texture,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
@@ -69,7 +92,7 @@ impl SourceTexture {
     fn upload(&self, queue: &wgpu::Queue, rgba: &[u8]) {
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
+                texture: &self._texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -100,6 +123,8 @@ pub struct Compositor {
     program_view: wgpu::TextureView,
     host: SourceTexture,
     agent: SourceTexture,
+    shared_host: Vec<SourceTexture>,
+    active_shared: Option<usize>,
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: usize,
     vertices: Vec<Vertex>,
@@ -110,7 +135,7 @@ pub struct Compositor {
 struct DrawRange {
     start: u32,
     count: u32,
-    source_is_agent: bool,
+    source: SourceRef,
     scissor: Option<(u32, u32, u32, u32)>,
 }
 
@@ -239,6 +264,8 @@ impl Compositor {
             program_view,
             host,
             agent,
+            shared_host: Vec::new(),
+            active_shared: None,
             vertex_buffer,
             vertex_capacity,
             vertices: Vec::with_capacity(vertex_capacity),
@@ -261,6 +288,83 @@ impl Compositor {
         &self.program_texture
     }
 
+    /// True when the active wgpu backend can import a D3D11 shared texture.
+    /// eframe currently picks Vulkan on Windows; DX12 falls back to the CPU
+    /// preview upload path.
+    pub fn supports_shared_host_texture(&self) -> bool {
+        #[cfg(windows)]
+        {
+            // SAFETY: `as_hal` only returns a reference when the device really
+            // is the Vulkan backend, and the guard is not held past this call.
+            unsafe { self.device.as_hal::<wgpu::hal::vulkan::Api>() }.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub fn has_shared_host_texture(&self) -> bool {
+        !self.shared_host.is_empty()
+    }
+
+    /// Import the capture ring once. Each slot becomes a source texture that
+    /// the render pass can sample without a CPU copy.
+    #[cfg(windows)]
+    pub fn import_shared_host(
+        &mut self,
+        textures: &[SharedHostTexture],
+    ) -> Result<(), CompositorError> {
+        if textures.is_empty() {
+            return Err(CompositorError::SharedImport("ring kosong".to_owned()));
+        }
+        self.clear_shared_host();
+        let mut imported = Vec::with_capacity(textures.len());
+        for info in textures {
+            let source =
+                import_shared_source(&self.device, &self.bind_group_layout, &self.sampler, info)?;
+            imported.push(source);
+        }
+        let first = imported[0].width;
+        let second = imported[0].height;
+        self.shared_host = imported;
+        self.active_shared = Some(0);
+        tracing::info!(
+            slots = self.shared_host.len(),
+            width = first,
+            height = second,
+            "shared D3D11 host textures imported"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn import_shared_host(
+        &mut self,
+        _textures: &[SharedHostTexture],
+    ) -> Result<(), CompositorError> {
+        Err(CompositorError::SharedUnsupported)
+    }
+
+    /// Choose the ring slot written most recently. The capture engine only
+    /// reuses a slot after the UI releases it.
+    pub fn select_shared_host(&mut self, slot: usize) {
+        if slot < self.shared_host.len() && self.active_shared != Some(slot) {
+            self.active_shared = Some(slot);
+        }
+    }
+
+    pub fn clear_shared_host(&mut self) {
+        self.shared_host.clear();
+        self.active_shared = None;
+    }
+
+    /// View of one imported slot, so the Agent source card can show the raw
+    /// capture without a CPU copy.
+    pub fn shared_host_view(&self, slot: usize) -> Option<&wgpu::TextureView> {
+        self.shared_host.get(slot).map(|source| &source.view)
+    }
+
     /// Recreate the program texture after a canvas resolution change.
     pub fn set_canvas(&mut self, canvas: CanvasSize) {
         if self.canvas == canvas {
@@ -273,6 +377,9 @@ impl Compositor {
     }
 
     pub fn update_host_frame(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        if self.has_shared_host_texture() {
+            return;
+        }
         if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
             return;
         }
@@ -295,6 +402,9 @@ impl Compositor {
     /// Animate the synthetic host source when capture is off. Call at preview
     /// cadence (10–30 Hz) to keep CPU cost low.
     pub fn update_test_pattern(&mut self, time: std::time::Duration) {
+        if self.has_shared_host_texture() {
+            return;
+        }
         let pixels = self.test_pattern.render(time).to_vec();
         if self.host.width == self.test_pattern.width()
             && self.host.height == self.test_pattern.height()
@@ -362,15 +472,16 @@ impl Compositor {
                     None => (0, 0, self.canvas.width, self.canvas.height),
                 };
                 pass.set_scissor_rect(x, y, w, h);
-                pass.set_bind_group(
-                    0,
-                    if draw.source_is_agent {
-                        &self.agent.bind_group
-                    } else {
-                        &self.host.bind_group
-                    },
-                    &[],
-                );
+                let bind_group = match draw.source {
+                    SourceRef::Host => &self.host.bind_group,
+                    SourceRef::Agent => &self.agent.bind_group,
+                    SourceRef::SharedHost(index) => self
+                        .shared_host
+                        .get(index)
+                        .map(|source| &source.bind_group)
+                        .unwrap_or(&self.host.bind_group),
+                };
+                pass.set_bind_group(0, bind_group, &[]);
                 pass.draw(draw.start..draw.start + draw.count, 0..1);
             }
         }
@@ -385,10 +496,18 @@ impl Compositor {
         let height_scale = 2.0 / canvas.height;
 
         for item in &scene.items {
-            let (source_width, source_height) = if item.source_id == AGENT_SOURCE_ID {
-                (self.agent.width, self.agent.height)
+            let (source_width, source_height, source_ref) = if item.source_id == AGENT_SOURCE_ID {
+                (self.agent.width, self.agent.height, SourceRef::Agent)
             } else if item.source_id == HOST_SOURCE_ID {
-                (self.host.width, self.host.height)
+                let shared = self
+                    .active_shared
+                    .and_then(|slot| self.shared_host.get(slot).map(|source| (slot, source)));
+                match shared {
+                    Some((slot, source)) => {
+                        (source.width, source.height, SourceRef::SharedHost(slot))
+                    }
+                    None => (self.host.width, self.host.height, SourceRef::Host),
+                }
             } else {
                 continue;
             };
@@ -474,7 +593,7 @@ impl Compositor {
             self.draws.push(DrawRange {
                 start,
                 count: 6,
-                source_is_agent: item.source_id == AGENT_SOURCE_ID,
+                source: source_ref,
                 scissor,
             });
         }
@@ -565,11 +684,97 @@ fn create_source(
         ],
     });
     SourceTexture {
-        texture,
+        _texture: texture,
+        view,
         bind_group,
         width,
         height,
     }
+}
+
+/// Import a D3D11 NT shared handle as a sampleable Vulkan texture.
+///
+/// The D3D11 texture stays in the `GENERAL` layout while it is shared, which is
+/// valid for shader reads. wgpu is told the texture is already in
+/// `TextureUses::RESOURCE`, so it never emits a layout transition that would
+/// discard the captured pixels. The texture is therefore sample-only: never
+/// copy into or out of it through wgpu.
+#[cfg(windows)]
+fn import_shared_source(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    info: &SharedHostTexture,
+) -> Result<SourceTexture, CompositorError> {
+    use windows::Win32::Foundation::HANDLE;
+
+    let width = info.width.max(1);
+    let height = info.height.max(1);
+    let hal_device = unsafe { device.as_hal::<wgpu::hal::vulkan::Api>() }
+        .ok_or(CompositorError::SharedUnsupported)?;
+    let hal_desc = wgpu::hal::TextureDescriptor {
+        label: Some("duocast-host-shared"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::wgt::TextureUses::RESOURCE,
+        memory_flags: wgpu::hal::MemoryFlags::empty(),
+        view_formats: Vec::new(),
+    };
+    let hal_texture = unsafe {
+        hal_device.texture_from_d3d11_shared_handle(HANDLE(info.handle as *mut _), &hal_desc)
+    }
+    .map_err(|error| CompositorError::SharedImport(format!("{error:?}")))?;
+
+    let descriptor = wgpu::TextureDescriptor {
+        label: Some("duocast-host-shared"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    };
+    let texture = unsafe {
+        device.create_texture_from_hal::<wgpu::hal::vulkan::Api>(
+            hal_texture,
+            &descriptor,
+            wgpu::wgt::TextureUses::RESOURCE,
+        )
+    };
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("duocast-host-shared-bind"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    Ok(SourceTexture {
+        _texture: texture,
+        view,
+        bind_group,
+        width,
+        height,
+    })
 }
 
 fn agent_placeholder(width: u32, height: u32) -> Vec<u8> {
@@ -669,9 +874,19 @@ mod tests {
             "compositor GPU test adapter: {} ({:?}, {:?})",
             info.name, info.backend, info.device_type
         );
+        let mut required_features = wgpu::Features::empty();
+        if adapter
+            .features()
+            .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32)
+        {
+            required_features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32;
+        }
+        let descriptor = wgpu::DeviceDescriptor {
+            required_features,
+            ..Default::default()
+        };
         let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("request device");
+            pollster::block_on(adapter.request_device(&descriptor)).expect("request device");
         Some((device, queue))
     }
 
@@ -792,6 +1007,128 @@ mod tests {
         assert_eq!(above, [0, 0, 0], "clipped overflow={above:?}");
         let below = pixel(&frame, 140, 110);
         assert_eq!(below, [0, 0, 0], "clipped overflow={below:?}");
+    }
+
+    /// Create a D3D11 BGRA texture with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`
+    /// and return its NT handle. Mirrors what the capture engine will do.
+    #[cfg(windows)]
+    fn d3d11_shared_texture(
+        width: u32,
+        height: u32,
+        bgra: [u8; 4],
+    ) -> (
+        windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        isize,
+    ) {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
+            ID3D11Texture2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1,
+        };
+        use windows::core::{Interface, PCWSTR};
+
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .expect("D3D11 device");
+        let device: ID3D11Device = device.expect("device");
+
+        let pixels = bgra.repeat((width * height) as usize);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
+                as u32,
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.expect("shared texture");
+        let texture: ID3D11Texture2D = texture.expect("texture");
+        let context = context.expect("context");
+        unsafe {
+            context.UpdateSubresource(&texture, 0, None, pixels.as_ptr().cast(), width * 4, 0);
+            context.Flush();
+        }
+
+        let resource: IDXGIResource1 = texture.cast().expect("IDXGIResource1");
+        let handle = unsafe {
+            resource.CreateSharedHandle(
+                None,
+                DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+                PCWSTR::null(),
+            )
+        }
+        .expect("shared handle");
+        (device, texture, handle.0 as isize)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn gpu_imports_d3d11_shared_texture() {
+        let Some((device, queue)) = gpu_device() else {
+            return;
+        };
+        let mut textures = Vec::new();
+        let mut infos = Vec::new();
+        for _ in 0..3 {
+            let (d3d_device, d3d_texture, handle) =
+                d3d11_shared_texture(1920, 1080, [0, 0, 255, 255]);
+            infos.push(SharedHostTexture {
+                handle,
+                width: 1920,
+                height: 1080,
+            });
+            textures.push((d3d_device, d3d_texture));
+        }
+
+        let canvas = CanvasSize::new(TEST_WIDTH, TEST_HEIGHT);
+        let mut compositor = Compositor::new(&device, &queue, canvas).expect("compositor");
+        if !compositor.supports_shared_host_texture() {
+            eprintln!("skipping shared-texture test: backend is not Vulkan");
+            return;
+        }
+        compositor
+            .import_shared_host(&infos)
+            .expect("import shared host textures");
+        compositor.select_shared_host(0);
+
+        let scene = Scene::from_preset("gpu", "gpu", LayoutPreset::SideBySide, canvas);
+        let frame = render_and_read(&device, &queue, &mut compositor, &scene);
+
+        let host = pixel(&frame, 79, 90);
+        assert!(host[0] > 200 && host[1] < 40, "shared host={host:?}");
+        drop(textures);
     }
 
     #[test]

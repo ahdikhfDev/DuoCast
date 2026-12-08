@@ -9,6 +9,7 @@ mod cli;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::Parser;
@@ -17,8 +18,10 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
 use duocast_capture::{CaptureEngine, CaptureStatus};
+use duocast_compositor::{Compositor, SharedHostTexture};
 use duocast_core::config::Config;
 use duocast_core::ids::normalize_pair_code;
+use duocast_core::layout::{CanvasSize, LayoutPreset};
 use duocast_core::paths::AppPaths;
 use duocast_core::scene::Scene;
 use duocast_core::state::AppMode;
@@ -88,6 +91,19 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if cli.shared_capture_test || cli.shared_capture_save.is_some() {
+        let report = shared_capture_test(&cli)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("shared capture test gagal: frame tidak terbaca dari GPU");
+        }
+        return Ok(());
+    }
+
     if cli.capture_test || cli.capture_save.is_some() {
         let report = capture_test(&cli)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -141,6 +157,7 @@ fn run() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_options(),
         centered: true,
         multisampling: 0,
         depth_buffer: 0,
@@ -160,6 +177,36 @@ fn run() -> anyhow::Result<()> {
     )
     .map_err(|error| anyhow::anyhow!("eframe: {error}"))?;
     Ok(())
+}
+
+/// Request the Vulkan external-memory feature when the adapter offers it.
+///
+/// eframe creates the device, so the extra feature has to be injected through
+/// its device descriptor. If the adapter cannot import D3D11 handles, the
+/// compositor keeps the CPU upload fallback and the app still runs.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup};
+
+    let mut config = WgpuConfiguration::default().with_surface_config(SurfaceConfig::LOW_LATENCY);
+    if let WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
+        // Prefer the display adapter. On hybrid laptops the WGC capture device
+        // is created on the integrated GPU, so a discrete-only wgpu adapter
+        // cannot import its shared textures.
+        setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
+        let base = Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut descriptor = base(adapter);
+            if adapter
+                .features()
+                .contains(eframe::wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32)
+            {
+                descriptor.required_features |=
+                    eframe::wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32;
+            }
+            descriptor
+        });
+    }
+    config
 }
 
 struct InstanceLock {
@@ -411,6 +458,206 @@ fn capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     });
     engine.stop();
     Ok(report)
+}
+
+/// End-to-end proof of the zero-copy path: WGC writes a D3D11 shared texture,
+/// wgpu imports it as a Vulkan texture, the compositor draws it, and the
+/// resulting program texture is read back. This avoids the UI feedback loop
+/// that a self-capture screenshot produces.
+fn shared_capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    const WIDTH: u32 = 1920;
+    const HEIGHT: u32 = 1080;
+    const BYTES_PER_ROW: u32 = WIDTH * 4;
+
+    let monitors = CaptureEngine::list_monitors();
+    let mut engine = CaptureEngine::start_shared(0, false, false)
+        .map_err(|error| anyhow::anyhow!("shared capture start: {error}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (shared_textures, first_frame) = loop {
+        let textures = engine.shared_textures();
+        let frame = engine.latest_shared_frame();
+        if !textures.is_empty()
+            && let Some(frame) = frame
+        {
+            break (textures, frame);
+        }
+        if Instant::now() >= deadline {
+            engine.stop();
+            anyhow::bail!("shared capture tidak menghasilkan frame dalam 3 detik");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    // Sample the publish rate instead of stopping at the first frame. This is
+    // the capture-side benchmark; the UI compositor runs separately. No wgpu
+    // import happens yet, so every slot can be released immediately.
+    let sample_start = Instant::now();
+    let sample_duration = Duration::from_millis(1_500);
+    let slot_flags = engine.shared_slot_flags();
+    let mut last = first_frame;
+    while sample_start.elapsed() < sample_duration {
+        if let Some(frame) = engine.latest_shared_frame()
+            && frame.sequence != last.sequence
+        {
+            for flag in slot_flags.iter() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            last = frame;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let shared_frame = last;
+    let capture_fps = shared_frame.sequence.saturating_sub(first_frame.sequence) as f64
+        / sample_start.elapsed().as_secs_f64();
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .map_err(|error| anyhow::anyhow!("wgpu adapter: {error}"))?;
+    let info = adapter.get_info();
+    if info.backend != wgpu::Backend::Vulkan {
+        engine.stop();
+        anyhow::bail!(
+            "shared capture test butuh backend Vulkan, dapat {:?}",
+            info.backend
+        );
+    }
+    if !adapter
+        .features()
+        .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32)
+    {
+        engine.stop();
+        anyhow::bail!("adapter Vulkan tidak mendukung VK_KHR_external_memory_win32");
+    }
+    let descriptor = wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32,
+        ..Default::default()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))
+        .map_err(|error| anyhow::anyhow!("wgpu device: {error}"))?;
+
+    let mut compositor = Compositor::new(&device, &queue, CanvasSize::HD1080)
+        .map_err(|error| anyhow::anyhow!("compositor: {error}"))?;
+    let gpu_textures: Vec<SharedHostTexture> = shared_textures
+        .iter()
+        .map(|texture| SharedHostTexture {
+            handle: texture.handle,
+            width: texture.width,
+            height: texture.height,
+        })
+        .collect();
+    compositor
+        .import_shared_host(&gpu_textures)
+        .map_err(|error| anyhow::anyhow!("import shared texture: {error}"))?;
+    compositor.select_shared_host(shared_frame.slot);
+
+    let scene = Scene::from_preset(
+        "shared-test",
+        "shared-test",
+        LayoutPreset::SideBySide,
+        CanvasSize::HD1080,
+    );
+    compositor.render(&scene);
+
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("duocast-shared-readback"),
+        size: u64::from(BYTES_PER_ROW) * u64::from(HEIGHT),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("duocast-shared-readback-encoder"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: compositor.program_texture(),
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(BYTES_PER_ROW),
+                rows_per_image: Some(HEIGHT),
+            },
+        },
+        wgpu::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let slice = readback.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|error| anyhow::anyhow!("poll: {error}"))?;
+    receiver
+        .recv()
+        .map_err(|error| anyhow::anyhow!("map callback: {error}"))?
+        .map_err(|error| anyhow::anyhow!("map readback: {error}"))?;
+    let data = slice
+        .get_mapped_range()
+        .map_err(|error| anyhow::anyhow!("mapped range: {error}"))?
+        .to_vec();
+    readback.unmap();
+
+    let total = u64::from(WIDTH) * u64::from(HEIGHT);
+    let mut lit = 0u64;
+    let mut sums = [0u64; 3];
+    for pixel in data.as_chunks::<4>().0 {
+        let brightness = u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2]);
+        if brightness > 24 {
+            lit += 1;
+        }
+        sums[0] += u64::from(pixel[0]);
+        sums[1] += u64::from(pixel[1]);
+        sums[2] += u64::from(pixel[2]);
+    }
+    let lit_ratio = lit as f64 / total as f64;
+    let avg_rgb = [sums[0] / total, sums[1] / total, sums[2] / total];
+
+    if let Some(path) = &cli.shared_capture_save {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        image::save_buffer(path, &data, WIDTH, HEIGHT, image::ColorType::Rgba8)?;
+    }
+
+    engine.stop();
+    Ok(serde_json::json!({
+        "ok": lit_ratio > 0.05,
+        "platform": std::env::consts::OS,
+        "monitors": monitors.iter().map(|m| serde_json::json!({
+            "index": m.index,
+            "name": m.name,
+            "width": m.width,
+            "height": m.height,
+        })).collect::<Vec<_>>(),
+        "adapter": info.name,
+        "backend": format!("{:?}", info.backend),
+        "shared_textures": shared_textures.len(),
+        "slot": shared_frame.slot,
+        "sequence": shared_frame.sequence,
+        "capture_fps": capture_fps,
+        "width": WIDTH,
+        "height": HEIGHT,
+        "lit_ratio": lit_ratio,
+        "avg_rgb": avg_rgb,
+        "saved": cli.shared_capture_save.as_ref().map(|path| path.display().to_string()),
+    }))
 }
 
 fn diagnostics_text(paths: &AppPaths, config: &Config, db: Option<&Database>) -> String {

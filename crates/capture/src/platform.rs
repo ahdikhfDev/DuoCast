@@ -10,15 +10,21 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::{IDirect3DDevice, IDirect3DSurface};
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{HMODULE, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, LPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
+    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC,
+    D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Resource,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter, IDXGIDevice,
+    IDXGIResource1,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
@@ -38,11 +44,11 @@ use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::core::{BOOL, HSTRING, IInspectable, Interface};
+use windows::core::{BOOL, HSTRING, IInspectable, Interface, PCWSTR};
 
 use crate::{
-    AudioKind, AudioShared, CaptureError, FRAME_INTERVAL, FrameData, MonitorInfo, VideoShared,
-    meter_from_peak,
+    AudioKind, AudioShared, CaptureError, FRAME_INTERVAL, FrameData, MonitorInfo, SharedFrame,
+    SharedTextureInfo, VideoShared, meter_from_peak,
 };
 use duocast_core::error::ErrorCode;
 
@@ -145,9 +151,14 @@ unsafe extern "system" fn monitor_callback(
     BOOL(1)
 }
 
-pub fn run_video(monitor_index: usize, shared: Arc<VideoShared>, stop: Arc<AtomicBool>) {
+pub fn run_video(
+    monitor_index: usize,
+    shared: Arc<VideoShared>,
+    stop: Arc<AtomicBool>,
+    shared_mode: bool,
+) {
     let _com = ComGuard::new();
-    if let Err(error) = run_video_inner(monitor_index, Arc::clone(&shared), stop) {
+    if let Err(error) = run_video_inner(monitor_index, Arc::clone(&shared), stop, shared_mode) {
         shared.fail(error);
     }
     shared.running.store(false, Ordering::Relaxed);
@@ -157,6 +168,7 @@ fn run_video_inner(
     monitor_index: usize,
     shared: Arc<VideoShared>,
     stop: Arc<AtomicBool>,
+    shared_mode: bool,
 ) -> Result<(), CaptureError> {
     ensure_dpi_awareness();
     let monitors = raw_monitors();
@@ -203,6 +215,18 @@ fn run_video_inner(
     let dxgi_device: IDXGIDevice = device
         .cast()
         .map_err(|err| capture_error("D3D11 device bukan DXGI device", err))?;
+    if let Ok(adapter) = unsafe { dxgi_device.GetAdapter() }
+        && let Ok(desc) = unsafe { adapter.GetDesc() }
+    {
+        let name = String::from_utf16_lossy(
+            &desc.Description[..desc
+                .Description
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(desc.Description.len())],
+        );
+        tracing::info!(adapter = %name, vendor = desc.VendorId, device = desc.DeviceId, "D3D11 capture adapter");
+    }
     let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
         .map_err(|err| capture_error("Gagal membungkus D3D11 device", err))?;
     let winrt_device: IDirect3DDevice = inspectable
@@ -247,6 +271,10 @@ fn run_video_inner(
         stop: Arc::clone(&stop),
         sequence: AtomicU64::new(0),
         last_copy: Mutex::new(None),
+        shared_mode,
+        shared_textures: Mutex::new(None),
+        shared_handles: Mutex::new(Vec::new()),
+        shared_query: Mutex::new(None),
     });
 
     let handler_sink = Arc::clone(&sink);
@@ -300,6 +328,10 @@ struct FrameSink {
     stop: Arc<AtomicBool>,
     sequence: AtomicU64,
     last_copy: Mutex<Option<Instant>>,
+    shared_mode: bool,
+    shared_textures: Mutex<Option<Vec<ID3D11Texture2D>>>,
+    shared_handles: Mutex<Vec<isize>>,
+    shared_query: Mutex<Option<ID3D11Query>>,
 }
 
 impl FrameSink {
@@ -329,6 +361,10 @@ impl FrameSink {
         unsafe { texture.GetDesc(&mut desc) };
         if desc.Width == 0 || desc.Height == 0 {
             return Ok(());
+        }
+
+        if self.shared_mode {
+            return self.copy_frame_shared(&texture, desc.Width, desc.Height);
         }
 
         let mut staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
@@ -418,6 +454,232 @@ impl FrameSink {
         );
         Ok(())
     }
+
+    fn copy_frame_shared(
+        &self,
+        source: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+    ) -> Result<(), CaptureError> {
+        let flags = self.shared.slot_flags();
+        if flags.is_empty() {
+            return Ok(());
+        }
+        self.ensure_shared_ring(width, height)?;
+
+        // Pick a slot the UI has released. If all slots are still in flight,
+        // drop this frame instead of overwriting a texture the GPU is reading.
+        let start = self.sequence.load(Ordering::Relaxed) as usize;
+        let mut chosen = None;
+        for offset in 0..flags.len() {
+            let index = (start + offset) % flags.len();
+            if flags[index].swap(false, Ordering::AcqRel) {
+                chosen = Some(index);
+                break;
+            }
+        }
+        let Some(slot) = chosen else {
+            tracing::debug!("shared capture ring busy; frame dropped");
+            return Ok(());
+        };
+        let mut release = SlotRelease {
+            flag: &flags[slot],
+            armed: true,
+        };
+
+        let ring = self
+            .shared_textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(textures) = ring.as_ref() else {
+            return Ok(());
+        };
+        let Some(destination) = textures.get(slot) else {
+            return Ok(());
+        };
+
+        let destination_resource: ID3D11Resource = destination
+            .cast()
+            .map_err(|err| capture_error("Shared texture bukan resource", err))?;
+        let source_resource: ID3D11Resource = source
+            .cast()
+            .map_err(|err| capture_error("Frame texture bukan resource", err))?;
+        unsafe {
+            self.context
+                .CopyResource(&destination_resource, &source_resource);
+        }
+
+        // D3D11 and Vulkan use different queues. Wait on the copy event before
+        // publishing so the importer never samples a half-written frame.
+        let query = self.ensure_shared_query()?;
+        unsafe {
+            self.context.End(&query);
+            self.context.Flush();
+        }
+        let deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            let result = unsafe {
+                self.context
+                    .GetData(&query, None, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32)
+            };
+            if result.is_ok() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(CaptureError::new(
+                    ErrorCode::CaptureSourceLost,
+                    "Copy texture bersama tidak selesai dalam 100 ms.",
+                ));
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        drop(ring);
+
+        release.armed = false;
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        self.shared.publish_shared(SharedFrame { slot, sequence });
+        tracing::debug!(slot, sequence, "shared capture frame published");
+        Ok(())
+    }
+
+    fn ensure_shared_ring(&self, width: u32, height: u32) -> Result<(), CaptureError> {
+        let mut ring = self
+            .shared_textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let compatible = ring
+            .as_ref()
+            .and_then(|textures| textures.first())
+            .is_some_and(|texture| {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { texture.GetDesc(&mut desc) };
+                desc.Width == width && desc.Height == height
+            });
+        if compatible {
+            return Ok(());
+        }
+
+        let slots = self.shared.slot_flags().len().max(1);
+        let mut textures = Vec::with_capacity(slots);
+        let mut infos = Vec::with_capacity(slots);
+        let mut handles = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            let texture = create_shared_texture(&self.device, width, height)?;
+            let handle = shared_handle(&texture)?;
+            let raw = handle.0 as isize;
+            infos.push(SharedTextureInfo {
+                handle: raw,
+                width,
+                height,
+            });
+            handles.push(raw);
+            textures.push(texture);
+        }
+        *ring = Some(textures);
+        {
+            let mut stored = self
+                .shared_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for handle in stored.drain(..) {
+                unsafe {
+                    let _ = CloseHandle(HANDLE(handle as *mut _));
+                }
+            }
+            *stored = handles;
+        }
+        self.shared.publish_shared_textures(infos);
+        for flag in self.shared.slot_flags().iter() {
+            flag.store(true, Ordering::Release);
+        }
+        tracing::info!(width, height, slots, "shared capture ring created");
+        Ok(())
+    }
+
+    fn ensure_shared_query(&self) -> Result<ID3D11Query, CaptureError> {
+        let mut stored = self.shared_query.lock().unwrap_or_else(|e| e.into_inner());
+        if stored.is_none() {
+            let desc = D3D11_QUERY_DESC {
+                Query: D3D11_QUERY_EVENT,
+                MiscFlags: 0,
+            };
+            let mut query = None;
+            unsafe { self.device.CreateQuery(&desc, Some(&mut query)) }
+                .map_err(|err| capture_error("Query sinkronisasi GPU gagal dibuat", err))?;
+            *stored = query;
+        }
+        stored
+            .clone()
+            .ok_or_else(|| CaptureError::new(ErrorCode::Internal, "Query GPU kosong"))
+    }
+}
+
+/// Release a ring slot if the copy path returns early or fails.
+struct SlotRelease<'a> {
+    flag: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for SlotRelease<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for FrameSink {
+    fn drop(&mut self) {
+        let handles = self
+            .shared_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for handle in handles.iter().copied() {
+            unsafe {
+                let _ = CloseHandle(HANDLE(handle as *mut _));
+            }
+        }
+    }
+}
+
+fn create_shared_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<ID3D11Texture2D, CaptureError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width.max(1),
+        Height: height.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+        .map_err(|err| capture_error("Shared capture texture gagal dibuat", err))?;
+    texture.ok_or_else(|| CaptureError::new(ErrorCode::Internal, "Shared texture kosong"))
+}
+
+fn shared_handle(texture: &ID3D11Texture2D) -> Result<HANDLE, CaptureError> {
+    let resource: IDXGIResource1 = texture
+        .cast()
+        .map_err(|err| capture_error("Shared texture bukan DXGI resource", err))?;
+    unsafe {
+        resource.CreateSharedHandle(
+            None,
+            DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+            PCWSTR::null(),
+        )
+    }
+    .map_err(|err| capture_error("Shared texture handle gagal dibuat", err))
 }
 
 pub fn run_audio(kind: AudioKind, shared: Arc<AudioShared>, stop: Arc<AtomicBool>) {

@@ -82,15 +82,18 @@ The saved frame is [capture-frame.png](screenshots/capture-frame.png). The UI sc
 | wgpu compositor crate | **Done** | `crates/compositor`; one render pass into a 1920×1080 `Rgba8Unorm` program texture |
 | Source composition | **Done** | textured quads in z-order with contain/cover, crop UVs, rotation 0/90/180/270, opacity and per-item scissor |
 | Program texture reused by preview | **Done** | `egui_wgpu::Renderer::register_native_texture`; the preview samples the same texture the encoder will read |
-| GPU compositing for preview | **Done** | no CPU compositing and no extra readback; only the 960×540 source frame is uploaded CPU→GPU |
+| GPU compositing for preview | **Done** | no CPU compositing and no extra readback; the shared path uploads nothing, the CPU fallback uploads 960×540 |
 | Test-pattern source | **Done** | deterministic `TestPattern` uploaded at 10 Hz while capture is off; animation stops when capture is live |
 | Canvas follows settings | **Done** | program texture recreated and re-registered when the canvas changes (1920×1080 / 1280×720) |
-| GPU readback tests | **Done** | 3 tests on Intel UHD 770 / Vulkan: side-by-side host + agent, 4 px preset gap, contain letterbox, cover clipping, 90° rotation |
-| Shared-texture zero-copy capture | Not done | WGC → D3D11 staging → CPU BGRA→RGBA at 960×540 → `queue.write_texture` |
-| Full-resolution capture | Not done | capture source is 960×540 while the program texture is 1920×1080 |
-| Real dynamic-content benchmark | Not done | no 60 fps claim; the screenshot run showed 105 UI fps, not capture fps |
+| GPU readback tests | **Done** | 4 GPU tests on Intel UHD 770 / Vulkan: side-by-side, preset gap, contain letterbox, cover clipping, rotation, D3D11 shared-handle import |
+| Shared-texture zero-copy capture | **Done** (Windows + Vulkan) | WGC → D3D11 `SHARED_NTHANDLE` ring (3×1920×1080) → `wgpu::hal::vulkan::Device::texture_from_d3d11_shared_handle` → sample in the compositor |
+| Capture resolution | **Done** for shared path | ring is 1920×1080, no downscale; CPU fallback keeps the old 960×540 preview frame |
+| Frame hand-off safety | **Done** | D3D11 event query before publish; wgpu `on_submitted_work_done` releases a ring slot only after the compositor render finishes |
+| Dynamic-content benchmark | **Partial / measured** | Tk full-window animation: UI capture rate 45.8–48.2 fps (source/WGC-bound, not 60); app CPU 14.6–15.6% vs 29.3–29.7% of one core for the CPU path over 8 s |
+| DX12 / non-Vulkan fallback | **Done** | `supports_shared_host_texture()` checks the backend; otherwise capture runs the 960×540 CPU path and the UI keeps working |
+| Adapter matching | Partial / heuristic | eframe uses `PowerPreference::LowPower` so Vulkan normally lands on the display adapter used by WGC; a mismatch falls back to CPU (observed with the RTX 3050 before the fix) |
 
-GPU tests skip with a log line when no wgpu adapter exists, so a headless CI run cannot fake a pass.
+GPU and shared-texture tests skip with a log line when no wgpu adapter or Vulkan external-memory feature exists, so a headless CI run cannot fake a pass.
 
 ### Compositor evidence
 
@@ -102,11 +105,41 @@ cargo test -p duocast-compositor -- --nocapture
 compositor GPU test adapter: Intel(R) UHD Graphics 770 (Vulkan, IntegratedGpu)
 test tests::gpu_composites_host_and_agent_side_by_side ... ok
 test tests::gpu_cover_is_clipped_to_item_rect ... ok
+test tests::gpu_imports_d3d11_shared_texture ... ok
 test tests::gpu_rotates_about_item_center ... ok
-test result: ok. 6 passed; 0 failed
+test result: ok. 7 passed; 0 failed
 ```
 
-The live canvas in [host-live.png](screenshots/host-live.png) is now the composited program texture; `HOST · LIVE CAPTURE` and `LAPTOP · OFFLINE` are editor overlays drawn by egui and never enter the program texture.
+### Zero-copy evidence
+
+```bash
+cargo run -p duocast -- --shared-capture-test --shared-capture-save ./tmp/shared-frame.png
+```
+
+Observed report with a live 1920×1080 desktop and a Tk animation:
+
+```json
+{
+  "ok": true,
+  "platform": "windows",
+  "adapter": "Intel(R) UHD Graphics 770",
+  "backend": "Vulkan",
+  "shared_textures": 3,
+  "slot": 2,
+  "sequence": 51,
+  "width": 1920,
+  "height": 1080,
+  "lit_ratio": 0.486,
+  "capture_fps": 33.25,
+  "saved": "docs/screenshots/shared-frame.png"
+}
+```
+
+The composited frame is [shared-frame.png](screenshots/shared-frame.png). The live UI screenshot is [host-live.png](screenshots/host-live.png), with `LIVE CAPTURE · GPU` and `Source WGC · shared`; [agent.png](screenshots/agent.png) shows the raw shared texture in the Agent source card.
+
+In a separate 8-second UI run on the same animated window, the app used **14.6–15.6% of one core** with shared textures versus **29.3–29.7%** with `DUOCAST_FORCE_CPU_CAPTURE=1`. The capture rate was 45.8–48.2 fps in both runs because the Tk source/WGC update rate was the bottleneck, so **60 fps is still not claimed**.
+
+The live canvas in [host-live.png](screenshots/host-live.png) is the composited program texture; `HOST · LIVE CAPTURE` and `LAPTOP · OFFLINE` are editor overlays drawn by egui and never enter the program texture.
 
 ### Verification commands
 
@@ -117,6 +150,7 @@ cargo +stable-x86_64-pc-windows-gnu test --workspace
 cargo +stable-x86_64-pc-windows-gnu test -p duocast-compositor -- --nocapture
 cargo +stable-x86_64-pc-windows-gnu run -p duocast -- --no-ui --data-dir ./tmp/duocast-check
 cargo +stable-x86_64-pc-windows-gnu run -p duocast -- --capture-test
+cargo +stable-x86_64-pc-windows-gnu run -p duocast -- --shared-capture-test --shared-capture-save ./tmp/shared-frame.png
 ```
 
 On this machine the GNU toolchain override is required because `rust-toolchain.toml` resolves `stable` to the host MSVC toolchain and Visual Studio Build Tools are absent. CI uses MSVC.
@@ -125,21 +159,22 @@ On this machine the GNU toolchain override is required because `rust-toolchain.t
 
 ```text
 duocast             3 passed
-duocast-capture     4 passed
-duocast-compositor  6 passed (3 of them read pixels back from a real GPU)
+duocast-capture     5 passed
+duocast-compositor  7 passed (4 of them read pixels back from a real GPU)
 duocast-core       56 passed
 duocast-protocol   30 passed
 duocast-storage    11 passed
-total             110 passed, 0 failed
+total             112 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
 
 ### UI screenshots (self-captured)
 
-- [Host studio with live capture](screenshots/host-live.png)
-- [Captured frame (PNG evidence)](screenshots/capture-frame.png)
-- [Agent share](screenshots/agent.png)
+- [Host studio with live GPU capture](screenshots/host-live.png)
+- [Zero-copy composited frame (PNG evidence)](screenshots/shared-frame.png)
+- [Captured frame (CPU fallback)](screenshots/capture-frame.png)
+- [Agent share with shared-texture source card](screenshots/agent.png)
 - [Role picker](screenshots/role-select.png)
 - [Settings](screenshots/settings.png)
 - [Diagnostics](screenshots/diagnostics.png)
@@ -149,8 +184,9 @@ total             110 passed, 0 failed
 | Area | State | Owner phase |
 |---|---|---|
 | macOS ScreenCaptureKit / Linux PipeWire/X11 | Not started | Phase 8 |
-| Shared-texture zero-copy capture | WGC frames still cross a CPU staging texture at 960×540 before the GPU upload | Phase 3 follow-up |
-| Full-resolution capture path | Capture source is 960×540; the program canvas is 1920×1080 | Phase 3 follow-up |
+| Shared-texture import on DX12/non-Vulkan | Only the Vulkan D3D11 import is implemented; other backends use the 960×540 CPU path | Phase 3 follow-up |
+| Adapter LUID matching | `PowerPreference::LowPower` is a heuristic; mismatched wgpu/WGC adapters fall back to CPU | Phase 3 follow-up |
+| Window capture / DXGI fallback | Monitor WGC only, unchanged from Phase 2 | Phase 2/4 follow-up |
 | QUIC server/client, mDNS, pairing approval | Not started | Phase 4 |
 | Opus transport, jitter buffer, clock sync, mixer DSP | Capture levels only; no encoded media or mix | Phase 5 |
 | H.264/AAC encode, RTMP fan-out, recording | UI scaffolding only | Phase 6 |
@@ -161,20 +197,21 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 
 ## Risks / decisions to revisit
 
-1. **Frame rate** — WGC is update-driven. A static desktop produced ~18 frames/s; a synthetic full-screen animation with a 16 ms throttle produced ~40 frames/s. Staging copy takes 2–4 ms. Do not claim 1080p60 capture until a real game/video benchmark is recorded.
-2. **One CPU hop remains** — compositing is GPU-only now, but each WGC frame is still copied to a CPU staging texture (BGRA→RGBA, 960×540) and uploaded again. Importing the shared `ID3D11Texture2D` into wgpu and capturing at native resolution is the next performance task.
+1. **Frame rate** — WGC is update-driven. A static desktop produced ~18 frames/s; the animated shared-texture run produced 45.8–48.2 fps in the UI and 33.2 fps in the headless CLI (console partially covering the animation). The source update rate is the bottleneck. Do not claim 1080p60 capture until a real game/video benchmark is recorded.
+2. **Zero-copy is Vulkan-only** — the import uses `VK_KHR_external_memory_win32`. eframe is steered to Vulkan with `PowerPreference::LowPower` so the wgpu adapter normally matches the display adapter used by WGC. If a machine picks DX12 or a different GPU, the app logs the failure and restarts capture on the 960×540 CPU path instead of showing a black preview.
 3. **Program texture format** — the compositor uses `Rgba8Unorm`, not `Rgba8UnormSrgb`, so captured sRGB bytes pass through without a double gamma conversion in the egui preview. Revisit when the encoder/NV12 path defines its transfer function.
 4. **DPI awareness** — the CLI now sets per-monitor DPI awareness before enumerating monitors; the eframe process is already aware. Verify mixed-DPI multi-monitor behavior later.
 5. **Permission revocation** — a stalled stream is surfaced, but forcing Windows capture permission revocation and monitor hotplug needs a manual test.
 6. **Audio format** — the meter parser handles 16/24-bit PCM and 32-bit float mix formats. WASAPI mix format is normally float; unusual devices still need testing.
 7. **MSVC vs GNU** — local builds use MinGW because no Visual Studio C++ tools are installed. CI must prove the MSVC build before calling the build portable.
 8. **FFmpeg licensing** — no FFmpeg is linked yet. The planned LGPL-only build, hardware encoders and OpenH264 fallback still need legal and distribution review (docs `01`, `15`).
-9. **GPU test skip** — compositor tests skip when no adapter is present. A passing CI run without a GPU driver proves compilation, not pixels; the pixel proof above is from the local Intel UHD 770.
+9. **GPU test skip** — 4 compositor tests skip when no adapter or Vulkan external-memory feature is present. A passing CI run without a GPU driver proves compilation, not pixels; the pixel proof above is from the local Intel UHD 770.
+10. **Static-screen stall** — WGC is update-driven, so a completely static desktop can deliver no frames for seconds. The current 3 s `CAPTURE_STALLED` warning may fire during normal idle use; the UI animation in the benchmark hides it. Treat "no update" as idle rather than a fault in a later pass.
 
-## Next phase — Phase 4 (transport), after two Phase 3 follow-ups
+## Next phase — Phase 4 (transport)
 
-1. Import the WGC `ID3D11Texture2D` into wgpu (zero-copy) and capture at native resolution; keep the RGBA staging path as a fallback.
-2. Add a dynamic-content capture benchmark (game/video) to prove frame rate and GPU budget.
-3. Start Phase 4: QUIC server/client, mDNS discovery, pairing approval and relay health.
-4. Add monitor hotplug/source-lost recovery while the output stays alive.
-5. Keep the test-pattern and WASAPI paths for deterministic CI.
+1. Start Phase 4: QUIC server/client, mDNS discovery, pairing approval and relay health.
+2. Add monitor hotplug/source-lost recovery while the output stays alive.
+3. Keep the test-pattern and WASAPI paths for deterministic CI.
+4. Optional Phase 3 follow-up: match the Vulkan and D3D11 adapters by LUID and/or add a DX12 import so zero-copy is not Vulkan-only.
+5. Optional Phase 3 follow-up: record a real game/video benchmark before making a 1080p60 claim.
