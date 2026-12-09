@@ -529,7 +529,7 @@ fn muxer_for_path(path: &Path) -> (&'static str, &'static [&'static str]) {
         .to_ascii_lowercase();
     match extension.as_str() {
         "mkv" => ("matroska", &[]),
-        "mp4" | "m4v" => ("mp4", &["-movflags", "+faststart"]),
+        "mp4" | "m4v" => ("mp4", &["-movflags", "+frag_keyframe+empty_moov"]),
         _ => ("flv", &[]),
     }
 }
@@ -545,11 +545,13 @@ fn build_tee_spec(targets: &[OutputTarget]) -> Result<String, OutputError> {
     for target in targets {
         match target {
             OutputTarget::File(path) => {
-                slaves.push(format!(
-                    "[f={}:onfail=ignore]{}",
-                    muxer_for_path(path).0,
-                    escape_tee_url(path)
-                ));
+                let muxer = muxer_for_path(path).0;
+                let options = if muxer == "mp4" {
+                    "onfail=ignore:movflags=+frag_keyframe+empty_moov"
+                } else {
+                    "onfail=ignore"
+                };
+                slaves.push(format!("[f={muxer}:{options}]{}", escape_tee_url(path)));
             }
             OutputTarget::Rtmp(url) => {
                 slaves.push(format!("[f=flv:onfail=ignore]{url}"));
@@ -614,7 +616,7 @@ mod tests {
         assert_eq!(muxer_for_path(Path::new("out.MKV")).0, "matroska");
         assert_eq!(
             muxer_for_path(Path::new("out.mp4")),
-            ("mp4", &["-movflags", "+faststart"][..])
+            ("mp4", &["-movflags", "+frag_keyframe+empty_moov"][..])
         );
         assert_eq!(muxer_for_path(Path::new("out.unknown")).0, "flv");
     }
@@ -625,11 +627,12 @@ mod tests {
             OutputTarget::Rtmp("rtmp://host/app/key".into()),
             OutputTarget::File(PathBuf::from(r"C:\Users\me\rec.mkv")),
             OutputTarget::File(PathBuf::from("./tmp/out.flv")),
+            OutputTarget::File(PathBuf::from(r"C:\Users\me\rec.mp4")),
         ])
         .unwrap();
         assert_eq!(
             spec,
-            "[f=flv:onfail=ignore]rtmp://host/app/key|[f=matroska:onfail=ignore]C\\:/Users/me/rec.mkv|[f=flv:onfail=ignore]./tmp/out.flv"
+            "[f=flv:onfail=ignore]rtmp://host/app/key|[f=matroska:onfail=ignore]C\\:/Users/me/rec.mkv|[f=flv:onfail=ignore]./tmp/out.flv|[f=mp4:onfail=ignore:movflags=+frag_keyframe+empty_moov]C\\:/Users/me/rec.mp4"
         );
         assert!(build_tee_spec(&[OutputTarget::File("one.flv".into())]).is_err());
     }

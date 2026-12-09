@@ -301,7 +301,7 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | Connection test | **Done (TCP only)** | `--connection-test <url>` and the per-destination "Tes" button resolve the ingest and open a TCP connection with a 3 s timeout; the RTMP handshake is never sent, so nothing is published and the key is not verified. `--connection-self-test` proved a reachable local listener and rejected a closed port. |
 | Audio AAC + mux | **Done (file + UI)** | `Publisher::start_with_audio` feeds 48 kHz stereo f32 over a loopback TCP input; FFmpeg encodes AAC 160 kbps and muxes it with H.264. `--output-test` produces H.264 + AAC; `--program-test` produced 2 s of 48 kHz stereo AAC; UI Go Live recorded 54 video frames + 48 kHz stereo AAC. In shared mode the same AAC packets go to all tee slaves. |
 | 3-output fan-out + status/reconnect | **Partial** | `LiveSession` uses FFmpeg tee for 2-4 endpoints: one H.264/AAC encode, RTMP slaves with `onfail=ignore`, 2-frame queue, per-output status rows, session-level reconnect with 1-15 s backoff (5 attempts). Verified with three byte-identical files and with three loopback RTMP listeners (60 frames each). A failed RTMP slave is detected from the tee log and gets its own recovery publisher (a second encode only for that output); the healthy outputs stay on the shared encode. `--recovery-test` killed one listener mid-stream and restarted it: the healthy output kept 210 frames, the recovered one received 150 frames. A single endpoint keeps the independent publisher. Shared sessions that include a recording still do not retry the whole tee automatically (a restart would truncate the file). |
-| Recording MKV/MP4 + disk checks | **Partial** | Container follows the extension: `.mkv` -> matroska, `.mp4` -> mp4, `.flv` -> flv. UI Go Live wrote a 0.92 s 1920x1080@60 MKV (54 frames, AAC 48 kHz stereo, 75,521 bytes). Free space is checked before recording (<5 GB warns, <500 MB skips recording) and every 5 s while live (<5 GB warns once, <500 MB logs `RECORDING_DISK_LOW`). A broken recording slave is isolated by `onfail=ignore` (`--output-fail-test`), so a disk-full file failure does not stop the stream. Tee-mode MP4 skips faststart; a clean runtime stop of just the recording slave and fragmented MP4 are still pending. |
+| Recording MKV/MP4 + disk checks | **Partial** | Container follows the extension: `.mkv` -> matroska, `.mp4` -> fragmented MP4 (`+frag_keyframe+empty_moov`, playable after a crash), `.flv` -> flv. UI Go Live wrote a 0.92 s 1920x1080@60 MKV (54 frames, AAC 48 kHz stereo, 75,521 bytes). Free space is checked before recording (<5 GB warns, <500 MB skips recording) and every 5 s while live (<5 GB warns once, <500 MB logs `RECORDING_DISK_LOW`). A broken recording slave is isolated by `onfail=ignore` (`--output-fail-test`), so a disk-full file failure does not stop the stream. A clean runtime stop of just the recording slave is still pending. |
 | Session stats/history | **Done (basic)** | Go Live calls `start_session` on success and `finish_session` on Stop or window close (Drop finalizes the recording). `avg_fps`, target bitrate, dropped frames and output errors are stored; each output error is logged as a `session_events` row. Diagnostics now shows the last 8 sessions and the latest session events (the window scrolls). |
 
 ### Program output evidence
@@ -341,7 +341,7 @@ Observed on Windows 11 / Intel UHD 770 / Vulkan:
 }
 ```
 
-The same command with `.mkv` and `.mp4` primary outputs also passed 30 frames with AAC 48 kHz stereo, proving container selection.
+The same command with `.mkv` and `.mp4` primary outputs also passed 30 frames with AAC 48 kHz stereo, proving container selection. Two fragmented MP4 outputs were byte-identical (`+frag_keyframe+empty_moov`), so the file remains playable if the process dies before a clean stop.
 
 RTMP publish over the real network stack (FFmpeg RTMP listener on loopback):
 
@@ -439,7 +439,7 @@ The app labels these boundaries: **Go Live** now starts the encoder and shows pe
 
 1. Replace the recovery publisher's second encode with encoded-packet fan-out (one encode even while a slave recovers), and add segment-based retry for recordings.
 2. Publish to an external platform with a throwaway key and verify 401/403 handling; loopback already covers three concurrent outputs and a killed/restarted listener.
-3. Add crash-safe fragmented MP4, a system-tray icon (close currently minimizes to the taskbar), and a clean runtime stop for only the recording slave.
+3. Add a system-tray icon (close currently minimizes to the taskbar) and a clean runtime stop for only the recording slave.
 4. Bundle or link an LGPL FFmpeg build; remove the PATH dependency.
 5. Measure async readback on slower GPUs and consider a dedicated readback thread/fence; the UI path no longer blocks per frame.
 6. Hardware H.264 for the Agent preview remains separate (OpenH264 software today).
