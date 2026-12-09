@@ -463,6 +463,42 @@ impl Database {
         )? > 0)
     }
 
+    /// Certificate fingerprint pinned for a Host address, if previously
+    /// approved.
+    pub fn trusted_fingerprint(&self, device_id: &str) -> Result<Option<String>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT fingerprint FROM devices WHERE device_id = ?1")?;
+        let mut rows = stmt.query(params![device_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Record or refresh a trusted Host certificate after approval.
+    pub fn trust_device(
+        &mut self,
+        device_id: &str,
+        name: &str,
+        platform: &str,
+        fingerprint: &str,
+    ) -> Result<(), StorageError> {
+        let timestamp = now();
+        self.conn.execute(
+            "INSERT INTO devices(id, device_id, name, platform, fingerprint, trusted_at, last_seen_at)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(device_id) DO UPDATE SET
+                name = excluded.name,
+                platform = excluded.platform,
+                fingerprint = excluded.fingerprint,
+                trusted_at = excluded.trusted_at,
+                last_seen_at = excluded.last_seen_at",
+            params![device_id, name, platform, fingerprint, timestamp],
+        )?;
+        Ok(())
+    }
+
     pub fn start_session(&mut self, profile_id: &str) -> Result<i64, StorageError> {
         let timestamp = now();
         self.conn.execute(
@@ -776,6 +812,28 @@ mod tests {
             !columns
                 .iter()
                 .any(|c| c.contains("key") || c.contains("secret"))
+        );
+    }
+
+    #[test]
+    fn trusted_device_fingerprint_round_trips() {
+        let mut db = Database::open_in_memory().unwrap();
+        assert_eq!(db.trusted_fingerprint("192.168.1.10:47800").unwrap(), None);
+        db.trust_device("192.168.1.10:47800", "Studio-PC", "windows", "aaaa")
+            .unwrap();
+        assert_eq!(
+            db.trusted_fingerprint("192.168.1.10:47800")
+                .unwrap()
+                .as_deref(),
+            Some("aaaa")
+        );
+        db.trust_device("192.168.1.10:47800", "Studio-PC", "windows", "bbbb")
+            .unwrap();
+        assert_eq!(
+            db.trusted_fingerprint("192.168.1.10:47800")
+                .unwrap()
+                .as_deref(),
+            Some("bbbb")
         );
     }
 

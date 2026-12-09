@@ -96,6 +96,7 @@ pub enum AgentEvent {
     Connected {
         sas: String,
         remote: String,
+        host_name: String,
         resumed: bool,
         fingerprint: Option<String>,
         tls_pinned: bool,
@@ -550,6 +551,18 @@ impl AgentLink {
         pair_code: String,
         device_name: impl Into<String>,
     ) -> Result<Self, SessionError> {
+        Self::connect_with_pin(addr, room_id, pair_code, device_name, None)
+    }
+
+    /// Connect with a certificate fingerprint loaded from the trusted-device
+    /// store. `None` starts trust-on-first-use.
+    pub fn connect_with_pin(
+        addr: SocketAddr,
+        room_id: String,
+        pair_code: String,
+        device_name: impl Into<String>,
+        pinned_cert: Option<String>,
+    ) -> Result<Self, SessionError> {
         let (event_tx, event_rx) = mpsc::channel();
         let input = Arc::new(Mutex::new(None));
         let sas = Arc::new(Mutex::new(None));
@@ -576,6 +589,7 @@ impl AgentLink {
                     room_id,
                     pair_code,
                     device_name,
+                    pinned_cert,
                     event_tx,
                     input_for_thread,
                     sas_for_thread,
@@ -637,6 +651,7 @@ async fn agent_loop(
     room_id: String,
     pair_code: String,
     device_name: String,
+    mut pinned_cert: Option<String>,
     events: Sender<AgentEvent>,
     input: Arc<Mutex<Option<InputFrame>>>,
     sas_slot: Arc<Mutex<Option<String>>>,
@@ -644,7 +659,6 @@ async fn agent_loop(
 ) {
     let mut attempt = 0usize;
     let mut resume_token: Option<String> = None;
-    let mut pinned_cert: Option<String> = None;
     loop {
         if stop.load(Ordering::Acquire) {
             return;
@@ -673,12 +687,14 @@ async fn agent_loop(
                 let resumed = session.is_resumed();
                 let fingerprint = session.server_fingerprint().map(str::to_owned);
                 let tls_pinned = session.is_tls_pinned();
+                let host_name = session.host_name().to_owned();
                 let sas = session.sas().to_owned();
                 *sas_slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(sas.clone());
                 if events
                     .send(AgentEvent::Connected {
                         sas,
                         remote: addr.to_string(),
+                        host_name,
                         resumed,
                         fingerprint,
                         tls_pinned,
@@ -1148,6 +1164,51 @@ mod tests {
             reconnected_fingerprint.as_deref(),
             Some(fingerprint.as_str())
         );
+    }
+
+    #[test]
+    fn wrong_saved_pin_falls_back_to_approval() {
+        let host = HostLink::start("127.0.0.1:0".parse().unwrap()).expect("host");
+        let listening = wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::Listening { .. })
+        });
+        let HostEvent::Listening { addr } = listening else {
+            unreachable!()
+        };
+        let agent = AgentLink::connect_with_pin(
+            addr,
+            host.room_id.clone(),
+            host.pair_code.clone(),
+            "Laptop-Test",
+            Some("00".repeat(32)),
+        )
+        .expect("agent");
+
+        // The stale pin fails the TLS handshake. The Agent warns, drops the
+        // pin and retries as trust-on-first-use, which reaches approval.
+        wait_agent(&agent, Duration::from_secs(4), |event| {
+            matches!(event, AgentEvent::CertificateChanged)
+        });
+        let request = wait_host(&host, Duration::from_secs(6), |event| {
+            matches!(event, HostEvent::PairRequest { .. })
+        });
+        let HostEvent::PairRequest { id, .. } = request else {
+            unreachable!()
+        };
+        host.approve(id, true);
+        let connected = wait_agent(&agent, Duration::from_secs(4), |event| {
+            matches!(event, AgentEvent::Connected { .. })
+        });
+        let AgentEvent::Connected {
+            fingerprint,
+            tls_pinned,
+            ..
+        } = connected
+        else {
+            unreachable!()
+        };
+        assert!(!tls_pinned);
+        assert!(fingerprint.is_some());
     }
 
     #[test]

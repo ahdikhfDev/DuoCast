@@ -66,6 +66,7 @@ schema_migrations(version, applied_at)
 Aturan:
 
 - Stream key **tidak** ada di SQLite; hanya referensi keychain.
+- `devices.fingerprint` menyimpan SHA-256 sertifikat TLS Host (key `device_id` = `IP:port`); ini bukan secret dan dipakai untuk pinning saat reconnect.
 - `config_json` tidak boleh memuat token; validasi schema saat load.
 - Migrasi versi dengan tabel `schema_migrations`; backup DB sebelum migrasi.
 - Jangan menyimpan frame, audio, atau isi layar.

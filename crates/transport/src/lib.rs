@@ -425,6 +425,7 @@ pub struct AgentSession {
     media: SessionCipher,
     next_frame_id: u32,
     sas: String,
+    host_name: String,
     resume_token: Option<String>,
     resumed: bool,
     server_fingerprint: Option<String>,
@@ -521,10 +522,10 @@ impl AgentSession {
         let hello_ack = timeout(HANDSHAKE_TIMEOUT, read_plain(&mut recv))
             .await
             .map_err(|_| TransportError::Timeout("hello_ack"))??;
-        let (host_public, sas, effective_room) = match hello_ack {
+        let (host_public, sas, effective_room, host_name) = match hello_ack {
             ControlMessage::HelloAck {
                 proto,
-                host_name: _,
+                host_name,
                 pubkey,
                 sas,
                 room_id,
@@ -542,7 +543,7 @@ impl AgentSession {
                 if room.is_empty() {
                     return Err(TransportError::Pairing("Host tidak memberi room".into()));
                 }
-                (decode_public_key(&pubkey)?, sas, room)
+                (decode_public_key(&pubkey)?, sas, room, host_name)
             }
             ControlMessage::Reject { code, message } => {
                 return Err(TransportError::Rejected { code, message });
@@ -612,6 +613,7 @@ impl AgentSession {
             media,
             next_frame_id: 0,
             sas: computed_sas,
+            host_name,
             resume_token: issued_token,
             resumed,
             server_fingerprint,
@@ -621,6 +623,10 @@ impl AgentSession {
 
     pub fn sas(&self) -> &str {
         &self.sas
+    }
+
+    pub fn host_name(&self) -> &str {
+        &self.host_name
     }
 
     /// SHA-256 hex of the Host's leaf certificate, observed in this session.

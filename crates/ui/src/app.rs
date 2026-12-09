@@ -613,7 +613,18 @@ impl DuoCastApp {
         };
         let device = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Laptop".to_owned());
         let room_id = self.agent.host_room.clone().unwrap_or_default();
-        match AgentLink::connect(addr, room_id, code, device) {
+        let device_id = addr.to_string();
+        let pinned_cert =
+            self.db
+                .as_ref()
+                .and_then(|db| match db.trusted_fingerprint(&device_id) {
+                    Ok(pin) => pin,
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to load trusted fingerprint");
+                        None
+                    }
+                });
+        match AgentLink::connect_with_pin(addr, room_id, code, device, pinned_cert) {
             Ok(link) => {
                 self.agent_link = Some(link);
                 self.agent_link_sas = None;
@@ -783,10 +794,23 @@ impl DuoCastApp {
                 AgentEvent::Connected {
                     sas,
                     remote,
+                    host_name,
                     resumed,
                     fingerprint,
                     tls_pinned,
                 } => {
+                    if let Some(cert) = fingerprint.as_deref()
+                        && let Some(db) = self.db.as_mut()
+                    {
+                        let name = if host_name.is_empty() {
+                            remote.as_str()
+                        } else {
+                            host_name.as_str()
+                        };
+                        if let Err(error) = db.trust_device(&remote, name, "host", cert) {
+                            tracing::warn!(%error, "failed to persist trusted host");
+                        }
+                    }
                     self.agent_link_sas = Some(sas.clone());
                     self.agent_fingerprint = fingerprint;
                     self.agent_tls_pinned = tls_pinned;
