@@ -18,7 +18,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
 use duocast_audio::{
-    CHANNELS, ChannelConfig, JitterBuffer, LIMIT, Mixer, OPUS_FRAME_SAMPLES, OpusCodec,
+    CHANNELS, ChannelConfig, JitterBuffer, LIMIT, MixClock, Mixer, OPUS_FRAME_SAMPLES, OpusCodec,
     SAMPLE_RATE as AUDIO_SAMPLE_RATE, encode_pcm16_wav, tone_stereo,
 };
 use duocast_capture::{AudioKind, CaptureEngine, CaptureStatus};
@@ -30,7 +30,9 @@ use duocast_core::paths::AppPaths;
 use duocast_core::scene::Scene;
 use duocast_core::state::AppMode;
 use duocast_core::test_pattern::{TestPattern, TestTone, peak_level};
-use duocast_output::{AudioSettings, OutputTarget, Publisher, VideoSettings};
+use duocast_output::{
+    AudioSettings, LiveEndpoint, LiveSession, OutputTarget, Publisher, VideoSettings,
+};
 use duocast_protocol::{
     ReplayWindow,
     control::{ControlMessage, decode_frame, encode_frame},
@@ -120,6 +122,19 @@ fn run() -> anyhow::Result<()> {
             .unwrap_or(false)
         {
             anyhow::bail!("output test gagal: FLV/H.264 tidak valid");
+        }
+        return Ok(());
+    }
+
+    if cli.program_test {
+        let report = program_test(&cli)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("program test gagal: program/audio/fan-out tidak valid");
         }
         return Ok(());
     }
@@ -262,6 +277,7 @@ fn run() -> anyhow::Result<()> {
         join_host: cli.join_host.clone(),
         discover: cli.discover,
         auto_join: cli.auto_join,
+        auto_live: cli.auto_live,
     };
 
     let viewport = egui::ViewportBuilder::default()
@@ -670,6 +686,247 @@ fn output_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
         "frames": read_frames,
         "bytes": size,
         "file": path.display().to_string(),
+    }))
+}
+
+fn program_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    let seconds = cli.program_test_seconds.clamp(1.0, 10.0);
+    let settings = VideoSettings {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        bitrate_kbps: 6_000,
+    };
+    let primary = cli.program_test_save.clone();
+    if primary.exists() {
+        std::fs::remove_file(&primary)?;
+    }
+    let mut endpoints = vec![LiveEndpoint::recording("Utama", primary.clone())];
+    let fanout = if cli.program_test_fanout.as_os_str().is_empty() {
+        None
+    } else {
+        let path = cli.program_test_fanout.clone();
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        endpoints.push(LiveEndpoint::recording("Fan-out", path.clone()));
+        Some(path)
+    };
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .map_err(|error| anyhow::anyhow!("wgpu adapter: {error}"))?;
+    let adapter_info = adapter.get_info();
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .map_err(|error| anyhow::anyhow!("wgpu device: {error}"))?;
+    let mut compositor = Compositor::new(&device, &queue, CanvasSize::HD1080)
+        .map_err(|error| anyhow::anyhow!("compositor: {error}"))?;
+    let scene = Scene::from_preset(
+        "program-test",
+        "program-test",
+        LayoutPreset::SideBySide,
+        CanvasSize::HD1080,
+    );
+    compositor.render(&scene);
+
+    let session = LiveSession::start(endpoints, settings.clone(), AudioSettings::default())?;
+    let frames = (f64::from(settings.fps) * seconds).round().max(1.0) as u64;
+    let block_frames = (AUDIO_SAMPLE_RATE / settings.fps) as usize;
+    let target = block_frames * CHANNELS;
+    let mix_block_frames = duocast_audio::MIX_BLOCK_FRAMES;
+    let mut clock = MixClock::new(Instant::now());
+    let (mut mic_phase, mut pc_phase, mut laptop_phase) = (0.0, 0.0, 0.0);
+    let mut pending: Vec<f32> = Vec::with_capacity(target * 4);
+    let mut submitted = 0u64;
+    let mut dropped = 0u64;
+    let mut readback_bytes = 0usize;
+    let started = Instant::now();
+    let frame_period = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
+
+    for index in 0..frames {
+        let deadline = started + frame_period * index as u32;
+        // Feed the mixer in 10 ms blocks, like the WASAPI capture callbacks do.
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let mut mic = Vec::with_capacity(mix_block_frames * CHANNELS);
+            let mut pc = Vec::with_capacity(mix_block_frames * CHANNELS);
+            let mut laptop = Vec::with_capacity(mix_block_frames * CHANNELS);
+            tone_stereo(440.0, 0.16, mix_block_frames, &mut mic, &mut mic_phase);
+            tone_stereo(660.0, 0.12, mix_block_frames, &mut pc, &mut pc_phase);
+            tone_stereo(
+                880.0,
+                0.08,
+                mix_block_frames,
+                &mut laptop,
+                &mut laptop_phase,
+            );
+            clock.push_mic(&mic);
+            clock.push_pc(&pc);
+            clock.push_laptop(&laptop);
+            clock.tick(now);
+            pending.extend(clock.take_output());
+            let next = (now + Duration::from_millis(10)).min(deadline);
+            if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+        }
+        let mut audio = Vec::with_capacity(target);
+        let take = pending.len().min(target);
+        audio.extend(pending.drain(..take));
+        audio.resize(target, 0.0);
+
+        compositor.update_test_pattern(Duration::from_secs_f64(
+            index as f64 / f64::from(settings.fps),
+        ));
+        compositor.render(&scene);
+        let rgba = compositor.read_program_rgba()?;
+        readback_bytes += rgba.len();
+        match session.submit_wait(rgba, audio, Duration::from_secs(10)) {
+            duocast_output::SubmitResult::Queued => submitted += 1,
+            duocast_output::SubmitResult::Dropped => dropped += 1,
+            duocast_output::SubmitResult::Closed => {
+                anyhow::bail!("worker output berhenti saat program test")
+            }
+        }
+    }
+
+    let drain_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = session.status();
+        if status
+            .outputs
+            .iter()
+            .all(|output| output.frames >= submitted)
+            || status.outputs.iter().all(|output| output.fatal)
+            || Instant::now() >= drain_deadline
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let status = session.stop();
+
+    let mut files = Vec::new();
+    let mut all_ok = true;
+    let mut paths = vec![primary];
+    if let Some(path) = fanout {
+        paths.push(path);
+    }
+    for path in paths {
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-count_frames",
+                "-show_entries",
+                "stream=codec_type,codec_name,width,height,nb_read_frames,sample_rate,channels,duration",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()?;
+        if !probe.status.success() {
+            anyhow::bail!(
+                "ffprobe gagal untuk {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&probe.stderr).trim()
+            );
+        }
+        let report: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+        let streams = report["streams"].as_array().cloned().unwrap_or_default();
+        let video = streams
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .cloned()
+            .unwrap_or_default();
+        let audio = streams
+            .iter()
+            .find(|stream| stream["codec_type"] == "audio")
+            .cloned()
+            .unwrap_or_default();
+        let codec = video["codec_name"].as_str().unwrap_or("");
+        let audio_codec = audio["codec_name"].as_str().unwrap_or("");
+        let width = video["width"].as_u64().unwrap_or(0);
+        let height = video["height"].as_u64().unwrap_or(0);
+        let read_frames = video["nb_read_frames"]
+            .as_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        let audio_rate = audio["sample_rate"]
+            .as_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        let audio_channels = audio["channels"].as_u64().unwrap_or(0);
+        let file_ok = codec == "h264"
+            && audio_codec == "aac"
+            && width == u64::from(settings.width)
+            && height == u64::from(settings.height)
+            && read_frames >= frames.saturating_sub(5)
+            && audio_rate == u64::from(AUDIO_SAMPLE_RATE)
+            && audio_channels == 2;
+        all_ok &= file_ok;
+        files.push(serde_json::json!({
+            "ok": file_ok,
+            "file": path.display().to_string(),
+            "codec": codec,
+            "audio_codec": audio_codec,
+            "width": width,
+            "height": height,
+            "frames": read_frames,
+            "audio_rate": audio_rate,
+            "audio_channels": audio_channels,
+            "bytes": std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
+        }));
+    }
+
+    let outputs: Vec<serde_json::Value> = status
+        .outputs
+        .iter()
+        .map(|output| {
+            serde_json::json!({
+                "label": output.label,
+                "kind": format!("{:?}", output.kind),
+                "encoder": output.encoder,
+                "frames": output.frames,
+                "restarts": output.restarts,
+                "fatal": output.fatal,
+                "last_error": output.last_error,
+            })
+        })
+        .collect();
+    let frames_ok = submitted == frames && dropped == 0 && status.frames_dropped == 0;
+    let audio_ok = status.audio_samples == frames * target as u64;
+
+    Ok(serde_json::json!({
+        "ok": all_ok && frames_ok && audio_ok
+            && status.outputs.iter().all(|output| !output.fatal && output.frames >= frames),
+        "adapter": adapter_info.name,
+        "backend": format!("{:?}", adapter_info.backend),
+        "seconds": seconds,
+        "frames": frames,
+        "submitted": submitted,
+        "dropped": dropped,
+        "queue_dropped": status.frames_dropped,
+        "audio_samples": status.audio_samples,
+        "audio_ok": audio_ok,
+        "readback_bytes": readback_bytes,
+        "mixer": {
+            "underruns": clock.underruns(),
+            "dropped_samples": clock.dropped_samples(),
+            "drift_drops": clock.drift_drops(),
+            "drift_inserts": clock.drift_inserts(),
+        },
+        "outputs": outputs,
+        "files": files,
     }))
 }
 

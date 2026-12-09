@@ -15,6 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+pub mod live;
+
+pub use live::{
+    LiveEndpoint, LiveError, LiveOutputKind, LiveSession, LiveStatus, OutputStatus, SubmitResult,
+    rtmp_url_with_key,
+};
+
 /// Preferred hardware encoders, in order.
 pub const ENCODER_CANDIDATES: [&str; 3] = ["h264_mf", "h264_qsv", "h264_nvenc"];
 const MAX_LOG_LINES: usize = 200;
@@ -190,6 +197,10 @@ impl Publisher {
         let fps = settings.fps.to_string();
         let bitrate = format!("{}k", settings.bitrate_kbps);
         let gop = (settings.fps * 2).to_string();
+        let (muxer, muxer_flags) = match &target {
+            OutputTarget::File(path) => muxer_for_path(path),
+            OutputTarget::Rtmp(_) => ("flv", &[][..]),
+        };
         let mut args: Vec<String> = vec![
             "-hide_banner".into(),
             "-loglevel".into(),
@@ -246,7 +257,8 @@ impl Publisher {
                 audio.channels.to_string(),
             ]);
         }
-        args.extend(["-f".into(), "flv".into(), target_arg.clone()]);
+        args.extend(muxer_flags.iter().map(|flag| (*flag).to_owned()));
+        args.extend(["-f".into(), muxer.into(), target_arg.clone()]);
 
         let mut child = Command::new(&ffmpeg)
             .args(&args)
@@ -330,6 +342,23 @@ impl Publisher {
         Ok(())
     }
 
+    /// Detect an FFmpeg process that exited while it was supposed to keep
+    /// publishing. Returns the tail of its log so RTMP/auth failures surface.
+    pub fn poll(&mut self) -> Result<(), OutputError> {
+        match self.child.try_wait()? {
+            None => Ok(()),
+            Some(status) if status.success() => Err(OutputError::Closed),
+            Some(status) => {
+                let logs = self.logs_tail();
+                Err(OutputError::Ffmpeg(if logs.is_empty() {
+                    format!("ffmpeg keluar dengan {status}")
+                } else {
+                    logs
+                }))
+            }
+        }
+    }
+
     pub fn logs_tail(&self) -> String {
         self.logs
             .lock()
@@ -383,6 +412,20 @@ fn ffmpeg_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("ffmpeg"))
 }
 
+/// Pick the container from the recording file extension. RTMP always uses FLV.
+fn muxer_for_path(path: &Path) -> (&'static str, &'static [&'static str]) {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "mkv" => ("matroska", &[]),
+        "mp4" | "m4v" => ("mp4", &["-movflags", "+faststart"]),
+        _ => ("flv", &[]),
+    }
+}
+
 fn list_encoders(ffmpeg: &Path) -> Result<String, OutputError> {
     let output = Command::new(ffmpeg)
         .args(["-hide_banner", "-encoders"])
@@ -421,5 +464,16 @@ mod tests {
     fn refuses_software_only_encoders() {
         let list = " V..... libx264 ...\n V..... mpeg4 ...";
         assert_eq!(choose_encoder(list), None);
+    }
+
+    #[test]
+    fn picks_the_container_from_the_extension() {
+        assert_eq!(muxer_for_path(Path::new("out.flv")).0, "flv");
+        assert_eq!(muxer_for_path(Path::new("out.MKV")).0, "matroska");
+        assert_eq!(
+            muxer_for_path(Path::new("out.mp4")),
+            ("mp4", &["-movflags", "+faststart"][..])
+        );
+        assert_eq!(muxer_for_path(Path::new("out.unknown")).0, "flv");
     }
 }

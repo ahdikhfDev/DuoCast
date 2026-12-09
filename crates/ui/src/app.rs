@@ -20,6 +20,10 @@ use duocast_core::ids::{format_pair_code, new_pair_code, normalize_pair_code};
 use duocast_core::paths::AppPaths;
 use duocast_core::scene::Scene;
 use duocast_core::state::{AppMode, AppPhase};
+use duocast_output::{
+    AudioSettings, LiveEndpoint, LiveSession, LiveStatus, SubmitResult, VideoSettings,
+    rtmp_url_with_key,
+};
 use duocast_session::{AgentEvent, AgentLink, DiscoveredHost, Discovery, HostEvent, HostLink};
 use duocast_storage::{Database, Destination, SceneSummary, SecretStore};
 
@@ -53,6 +57,7 @@ pub struct Bootstrap {
     pub join_host: Option<String>,
     pub discover: bool,
     pub auto_join: bool,
+    pub auto_live: bool,
 }
 
 impl Default for Bootstrap {
@@ -71,6 +76,7 @@ impl Default for Bootstrap {
             join_host: None,
             discover: false,
             auto_join: false,
+            auto_live: false,
         }
     }
 }
@@ -172,6 +178,11 @@ pub struct DuoCastApp {
     pub compositor: Option<Compositor>,
     pub program_texture_id: Option<egui::TextureId>,
     pub last_test_pattern_upload: Instant,
+    pub live: Option<LiveSession>,
+    pub live_status: LiveStatus,
+    pub live_audio: Vec<f32>,
+    pub live_dropped_audio_frames: u64,
+    pub live_last_frame_at: Instant,
     pub host_link: Option<HostLink>,
     pub agent_link: Option<AgentLink>,
     pub discovery: Option<Discovery>,
@@ -277,6 +288,11 @@ impl DuoCastApp {
             compositor: None,
             program_texture_id: None,
             last_test_pattern_upload: Instant::now(),
+            live: None,
+            live_status: LiveStatus::default(),
+            live_audio: Vec::new(),
+            live_dropped_audio_frames: 0,
+            live_last_frame_at: Instant::now(),
             host_link: None,
             agent_link: None,
             discovery: None,
@@ -349,6 +365,10 @@ impl DuoCastApp {
         }
         if bootstrap.discover {
             app.start_discovery();
+        }
+        if bootstrap.auto_live {
+            app.config.recording.enabled = true;
+            app.go_live();
         }
         app
     }
@@ -492,6 +512,7 @@ impl DuoCastApp {
     }
 
     fn update_compositor(&mut self) {
+        self.pump_mixer();
         let configured = duocast_core::layout::CanvasSize::new(
             self.config.canvas.width,
             self.config.canvas.height,
@@ -522,6 +543,78 @@ impl DuoCastApp {
             self.last_test_pattern_upload = Instant::now();
         }
         compositor.render(&self.scene);
+        self.pump_live_output();
+    }
+
+    /// Drain the clock-paced mixer every UI frame. When Go Live is active the
+    /// PCM is kept for the encoder; otherwise it only feeds the meters.
+    fn pump_mixer(&mut self) {
+        if self.mode != AppMode::Host {
+            return;
+        }
+        self.mixer.tick(Instant::now());
+        self.mix_levels = self.mixer.levels();
+        let pcm = self.mixer.take_output();
+        if pcm.is_empty() || self.live.is_none() {
+            return;
+        }
+        self.live_audio.extend(pcm);
+        let limit = duocast_audio::SAMPLE_RATE as usize * duocast_audio::CHANNELS * 2;
+        if self.live_audio.len() > limit {
+            let excess = self.live_audio.len() - limit;
+            self.live_audio.drain(..excess);
+            self.live_dropped_audio_frames += (excess / duocast_audio::CHANNELS) as u64;
+        }
+    }
+
+    /// Read the composed program back once per output frame and hand it to the
+    /// fan-out worker together with exactly one frame of mixed stereo audio.
+    fn pump_live_output(&mut self) {
+        if self.live.is_none() {
+            return;
+        }
+        let fps = self.config.canvas.fps.clamp(1, 60);
+        let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+        let now = Instant::now();
+        if now.duration_since(self.live_last_frame_at) < interval {
+            return;
+        }
+        self.live_last_frame_at = now;
+        let Some(compositor) = self.compositor.as_ref() else {
+            return;
+        };
+        let rgba = match compositor.read_program_rgba() {
+            Ok(rgba) => rgba,
+            Err(error) => {
+                tracing::warn!(%error, "program readback failed; stopping live output");
+                self.stop_live();
+                self.toast(
+                    format!("Readback program gagal, Go Live dihentikan: {error}"),
+                    ToastKind::Error,
+                );
+                return;
+            }
+        };
+        let target = (duocast_audio::SAMPLE_RATE as usize * duocast_audio::CHANNELS) / fps as usize;
+        let mut audio = Vec::with_capacity(target);
+        let take = self.live_audio.len().min(target);
+        audio.extend(self.live_audio.drain(..take));
+        audio.resize(target, 0.0);
+        let result = self
+            .live
+            .as_ref()
+            .map(|live| live.submit(rgba, audio))
+            .unwrap_or(SubmitResult::Closed);
+        match result {
+            SubmitResult::Queued | SubmitResult::Dropped => {}
+            SubmitResult::Closed => {
+                self.stop_live();
+                self.toast(
+                    "Worker output berhenti; Go Live dihentikan.",
+                    ToastKind::Warning,
+                );
+            }
+        }
     }
 
     pub fn capture_active(&self) -> bool {
@@ -1182,9 +1275,6 @@ impl DuoCastApp {
             self.mixer.push_mic(&mic_pcm);
             self.mixer.push_pc(&system_pcm);
             self.mixer.push_laptop(&remote);
-            self.mixer.tick(Instant::now());
-            self.mix_levels = self.mixer.levels();
-            let _ = self.mixer.take_output();
         }
 
         match status {
@@ -1379,17 +1469,112 @@ impl DuoCastApp {
     }
 
     fn go_live(&mut self) {
-        if self.enabled_output_count() == 0 {
+        if self.live.is_some() {
+            self.stop_live();
+            return;
+        }
+        if self.enabled_output_count() == 0 && !self.config.recording.enabled {
             self.toast(
-                "Tambahkan minimal satu tujuan RTMP yang aktif.",
+                "Tambahkan minimal satu tujuan RTMP aktif atau aktifkan rekaman.",
                 ToastKind::Warning,
             );
             return;
         }
-        self.toast(
-            "Encoder dan fan-out RTMP aktif di Fase 6. Preview dan layout sudah bisa dipakai sekarang.",
-            ToastKind::Info,
-        );
+
+        let mut endpoints = Vec::new();
+        let mut notes = Vec::new();
+        for destination in self
+            .destinations
+            .iter()
+            .filter(|destination| destination.enabled)
+        {
+            match self.secrets.get_stream_key("default", &destination.id) {
+                Ok(Some(key)) if !key.trim().is_empty() => endpoints.push(LiveEndpoint::rtmp(
+                    destination.name.clone(),
+                    rtmp_url_with_key(&destination.rtmp_url, key.trim()),
+                )),
+                Ok(_) => notes.push(format!("{}: stream key kosong", destination.name)),
+                Err(error) => notes.push(format!("{}: {error}", destination.name)),
+            }
+        }
+
+        if self.config.recording.enabled {
+            let directory = self
+                .config
+                .recording
+                .directory
+                .clone()
+                .unwrap_or_else(|| self.paths.recordings_dir.clone());
+            if let Err(error) = std::fs::create_dir_all(&directory) {
+                self.toast(
+                    format!("Folder rekaman gagal dibuat: {error}"),
+                    ToastKind::Error,
+                );
+                return;
+            }
+            let extension = match self.config.recording.format {
+                duocast_core::config::RecordingFormat::Mkv => "mkv",
+                duocast_core::config::RecordingFormat::Mp4 => "mp4",
+            };
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            let path = directory.join(format!("duocast-{stamp}.{extension}"));
+            notes.push(format!("rekaman {}", path.display()));
+            endpoints.push(LiveEndpoint::recording("Rekaman", path));
+        }
+
+        if endpoints.is_empty() {
+            self.toast(
+                format!("Tidak ada output yang bisa dimulai. {}", notes.join("; ")),
+                ToastKind::Error,
+            );
+            return;
+        }
+
+        let video = VideoSettings {
+            width: self.config.canvas.width,
+            height: self.config.canvas.height,
+            fps: self.config.canvas.fps.clamp(1, 60),
+            bitrate_kbps: self.config.canvas.bitrate_kbps,
+        };
+        match LiveSession::start(endpoints, video, AudioSettings::default()) {
+            Ok(session) => {
+                self.live_status = session.status();
+                self.live = Some(session);
+                self.live_audio.clear();
+                self.live_dropped_audio_frames = 0;
+                self.live_last_frame_at = Instant::now();
+                let count = self.live_status.outputs.len();
+                let mut message = format!("Go Live: {count} output memakai program yang sama.");
+                if !self.capture_active() {
+                    message.push_str(" Capture belum aktif; test pattern yang dikirim.");
+                }
+                if !notes.is_empty() {
+                    message.push_str(&format!(" Catatan: {}.", notes.join("; ")));
+                }
+                self.toast(message, ToastKind::Success);
+            }
+            Err(error) => {
+                self.toast(format!("Go Live gagal: {error}"), ToastKind::Error);
+            }
+        }
+    }
+
+    fn stop_live(&mut self) {
+        if let Some(session) = self.live.take() {
+            self.live_status = session.stop();
+            self.live_audio.clear();
+            self.live_dropped_audio_frames = 0;
+            self.toast("Go Live dihentikan.", ToastKind::Info);
+        }
+    }
+
+    fn poll_live_status(&mut self) {
+        if let Some(session) = &self.live {
+            self.live_status = session.status();
+        }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1509,12 +1694,7 @@ impl DuoCastApp {
                             ))
                             .color(theme::TEXT),
                     );
-                    theme::chip(
-                        ui,
-                        "PREVIEW GPU · FASE 3",
-                        theme::ACCENT,
-                        theme::ACCENT_SOFT,
-                    );
+                    theme::chip(ui, "H.264 · FASE 6", theme::ACCENT, theme::ACCENT_SOFT);
                     ui.add_space(18.0);
 
                     if widgets::mode_switch(ui, &mut self.mode) {
@@ -1525,11 +1705,36 @@ impl DuoCastApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let live_active = self.live.is_some();
                         let live = ui
-                            .add(theme::live_button("Go Live"))
-                            .on_hover_text("Encoder dan RTMP diaktifkan di Fase 6");
+                            .add(theme::live_button(if live_active {
+                                "Stop"
+                            } else {
+                                "Go Live"
+                            }))
+                            .on_hover_text(if live_active {
+                                "Hentikan RTMP dan finalisasi rekaman"
+                            } else {
+                                "Encode program H.264 + AAC ke semua output aktif"
+                            });
                         if live.clicked() {
-                            self.go_live();
+                            if live_active {
+                                self.stop_live();
+                            } else {
+                                self.go_live();
+                            }
+                        }
+                        if live_active {
+                            let elapsed = self.live_status.elapsed().as_secs();
+                            let label = format!(
+                                "LIVE {:02}:{:02} · {}/{}",
+                                elapsed / 60,
+                                elapsed % 60,
+                                self.live_status.live_outputs(),
+                                self.live_status.outputs.len()
+                            );
+                            theme::chip(ui, &label, theme::LIVE, theme::PANEL_2);
+                            ui.add_space(6.0);
                         }
                         if ui.add(theme::ghost_button("Preview")).clicked() {
                             self.show_preview = true;
@@ -1582,8 +1787,11 @@ impl DuoCastApp {
             )
             .show(root, |ui| {
                 ui.horizontal_centered(|ui| {
-                    theme::status_dot(ui, theme::SUCCESS, 6.0);
-                    ui.label(theme::muted(if self.screen == Screen::Host {
+                    let live = self.live.is_some();
+                    theme::status_dot(ui, if live { theme::LIVE } else { theme::SUCCESS }, 6.0);
+                    ui.label(theme::muted(if live {
+                        "Encoder H.264 · Go Live"
+                    } else if self.screen == Screen::Host {
                         if self.capture_active() {
                             "Capture layar · live"
                         } else {
@@ -1617,7 +1825,8 @@ impl DuoCastApp {
                         .map(|us| format!("{:+.0} ms", us as f64 / 1000.0))
                         .unwrap_or_else(|| "—".to_owned());
                     widgets::stat_pill(ui, "AV", &av, false);
-                    widgets::stat_pill(ui, "Drop", "0", false);
+                    let dropped = self.live_status.frames_dropped + self.live_dropped_audio_frames;
+                    widgets::stat_pill(ui, "Drop", &dropped.to_string(), dropped > 0);
                     widgets::stat_pill(ui, "CPU", "—", false);
                     widgets::stat_pill(ui, "GPU", "—", false);
 
@@ -1726,6 +1935,7 @@ impl eframe::App for DuoCastApp {
         self.poll_monitors();
         self.sync_capture(&ctx);
         self.sync_links();
+        self.poll_live_status();
         self.update_compositor();
         self.handle_shortcuts(&ctx);
         self.top_bar(ui);

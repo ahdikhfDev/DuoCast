@@ -1344,6 +1344,7 @@ dependencies = [
  "duocast-capture",
  "duocast-compositor",
  "duocast-core",
+ "duocast-output",
  "duocast-protocol",
  "duocast-session",
  "duocast-storage",

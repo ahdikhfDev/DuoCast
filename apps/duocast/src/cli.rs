@@ -138,6 +138,26 @@ pub struct Cli {
     #[arg(long, value_name = "FLV", default_value = "./tmp/output-test.flv")]
     pub output_test_save: PathBuf,
 
+    /// Phase 6 check: composed program + mixed audio + two-output fan-out.
+    #[arg(long)]
+    pub program_test: bool,
+
+    /// Primary recording for --program-test.
+    #[arg(long, value_name = "FLV", default_value = "./tmp/program-test.flv")]
+    pub program_test_save: PathBuf,
+
+    /// Second fan-out file for --program-test. Pass an empty value to disable.
+    #[arg(
+        long,
+        value_name = "FLV",
+        default_value = "./tmp/program-test-fanout.flv"
+    )]
+    pub program_test_fanout: PathBuf,
+
+    /// Seconds to encode for --program-test.
+    #[arg(long, value_name = "SECS", default_value_t = 2.0)]
+    pub program_test_seconds: f64,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,
@@ -161,6 +181,10 @@ pub struct Cli {
     /// Development helper: connect to the first discovered Host automatically.
     #[arg(long, hide = true)]
     pub auto_join: bool,
+
+    /// Development helper: start Go Live with local recording on launch.
+    #[arg(long, hide = true)]
+    pub auto_live: bool,
 }
 
 impl Cli {

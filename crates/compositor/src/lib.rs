@@ -28,6 +28,8 @@ pub enum CompositorError {
     SharedUnsupported,
     #[error("shared texture gagal diimpor: {0}")]
     SharedImport(String),
+    #[error("readback program gagal: {0}")]
+    Readback(String),
 }
 
 /// One slot of the capture engine's D3D11 shared-texture ring.
@@ -286,6 +288,72 @@ impl Compositor {
     /// instead of asking the UI for pixels.
     pub fn program_texture(&self) -> &wgpu::Texture {
         &self.program_texture
+    }
+
+    /// Blocking CPU readback of the program texture as tightly packed RGBA.
+    /// Used by the Phase 6 output pipeline; it waits for the GPU and is not
+    /// intended for the 60 fps preview path.
+    pub fn read_program_rgba(&self) -> Result<Vec<u8>, CompositorError> {
+        let width = self.canvas.width;
+        let height = self.canvas.height;
+        let unpadded = width as usize * 4;
+        let padded = unpadded.next_multiple_of(256);
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("duocast-program-readback"),
+            size: (padded * height as usize) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("duocast-program-readback-encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.program_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded as u32),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| CompositorError::Readback(error.to_string()))?;
+        receiver
+            .recv()
+            .map_err(|error| CompositorError::Readback(error.to_string()))?
+            .map_err(|error| CompositorError::Readback(error.to_string()))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|error| CompositorError::Readback(error.to_string()))?;
+        let mut rgba = Vec::with_capacity(unpadded * height as usize);
+        for row in 0..height as usize {
+            let start = row * padded;
+            rgba.extend_from_slice(&mapped[start..start + unpadded]);
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(rgba)
     }
 
     /// True when the active wgpu backend can import a D3D11 shared texture.

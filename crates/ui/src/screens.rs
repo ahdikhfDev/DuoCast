@@ -678,6 +678,40 @@ pub fn host_right(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                 .color(if active > 2 { theme::WARNING } else { theme::MUTED }),
             );
 
+            if !app.live_status.outputs.is_empty() {
+                ui.add_space(8.0);
+                for output in &app.live_status.outputs {
+                    let color = if output.live {
+                        theme::SUCCESS
+                    } else if output.fatal {
+                        theme::LIVE
+                    } else {
+                        theme::WARNING
+                    };
+                    ui.horizontal(|ui| {
+                        theme::status_dot(ui, color, 6.0);
+                        ui.label(theme::small(&output.label));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(error) = &output.last_error {
+                                ui.label(
+                                    egui::RichText::new("gagal")
+                                        .font(FontId::new(10.5, FontFamily::Monospace))
+                                        .color(theme::LIVE),
+                                )
+                                .on_hover_text(error);
+                            } else if output.live {
+                                ui.label(theme::muted(format!(
+                                    "{} · {} frame",
+                                    output.encoder, output.frames
+                                )));
+                            } else {
+                                ui.label(theme::muted("menunggu"));
+                            }
+                        });
+                    });
+                }
+            }
+
             ui.add_space(14.0);
             widgets::section_heading(ui, "Rekaman");
             egui::Frame::NONE
@@ -717,7 +751,7 @@ pub fn host_right(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                         Some(path) => path.display().to_string(),
                         None => app.paths.recordings_dir.display().to_string(),
                     }));
-                    ui.label(theme::muted("Rekaman memakai encoder yang sama; aktif di Fase 6."));
+                    ui.label(theme::muted("Rekaman memakai encoder yang sama dan ditulis saat Go Live."));
                 });
         });
 }
@@ -849,7 +883,7 @@ pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
         }
         ui.add_space(6.0);
     }
-    if !app.preview_notice_dismissed && !app.capture_active() {
+    if !app.preview_notice_dismissed && !app.capture_active() && app.live.is_none() {
         egui::Frame::NONE
             .fill(Color32::from_rgb(0x14, 0x20, 0x36))
             .stroke(Stroke::new(1.0, theme::ACCENT_SOFT))
@@ -859,11 +893,11 @@ pub fn host_center(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     theme::status_dot(ui, theme::ACCENT, 6.0);
                     ui.label(theme::body(
-                        "Mode pratinjau: kanvas, layout, scene, dan pengaturan sudah aktif.",
+                        "Preview aktif: kanvas, layout, scene, dan pengaturan siap dipakai.",
                     ));
                 });
                 ui.label(theme::muted(
-                    "Capture layar asli, transport QUIC, dan encoder RTMP menyusul di fase berikutnya.",
+                    "Mulai capture untuk layar PC, sambungkan Agent lewat QUIC, lalu Go Live untuk H.264/AAC dan rekaman. RTMP nyata menunggu stream key.",
                 ));
                 ui.horizontal(|ui| {
                     if ui

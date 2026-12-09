@@ -1,6 +1,6 @@
 # 08 — Encoding & Streaming Outputs
 
-> Status (2026-12-09): `crates/output` implements the first slice: FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV mux with H.264 + AAC. `--output-test` verified 60 frames at 1920×1080@30 with AAC (150,429 bytes). RTMP publishing, fan-out, reconnects, recording and UI Go Live are not wired yet.
+> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture back from wgpu, pairs each frame with `MixClock` stereo audio, and fans out to up to three RTMP destinations plus one local recording. `--program-test` verified two simultaneous files at 1920x1080@30 with H.264 + AAC, 60 frames each and zero drops; UI Go Live recorded a 1920x1080@60 MKV. Real RTMP publishing and three remote destinations remain untested because no stream key/server was available.
 
 ## Goal
 
@@ -23,6 +23,15 @@ audio_mix (48kHz stereo)
 - Satu encoder video, satu encoder audio per sesi.
 - Packet video/audio digabung oleh tiap muxer; timestamp PTS/DTS konsisten.
 - Encoder hanya dijalankan saat live atau record; preview tidak mengencode.
+
+### Implemented sidecar slice (2026-12-09)
+
+- `duocast-output::LiveSession` owns one FFmpeg child per endpoint. The UI submits the composed RGBA frame (read back from the program texture) plus exactly one frame of `MixClock` stereo audio; the worker writes the same bytes to every publisher.
+- This means the current slice **re-encodes per endpoint** (H.264 + AAC in each FFmpeg). Two simultaneous files were verified; a single encoder with shared packets/tee and per-output muxing is still the target for 3 RTMP outputs.
+- The queue is two frames deep. If an output falls behind, frames are dropped and counted instead of growing latency.
+- Network failures retry with 1/2/4/8/15 s backoff and stop after 5 attempts; missing FFmpeg, no hardware encoder, and local recording failures are fatal (a recording retry would overwrite the file).
+- Recording container follows the extension: `.mkv` (matroska), `.mp4` (mp4 + faststart), otherwise FLV. RTMP always uses FLV.
+- Go Live reads destinations and stream keys from SQLite + the OS keychain; the URL is `rtmp_url + "/" + key`. A missing key is reported and that destination is skipped.
 
 ## Encoder selection
 

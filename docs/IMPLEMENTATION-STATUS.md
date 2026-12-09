@@ -1,8 +1,8 @@
 # DuoCast — Implementation Status
 
-**Baseline:** Phase 0–5 core complete (except clap/beep and physical audio swap); Phase 6 output pipeline started (2026-12-09)
+**Baseline:** Phase 0-5 core complete (except clap/beep and physical audio swap); Phase 6 program output, fan-out and recording are wired (2026-12-09)
 **Build verified:** Windows 11 x86_64, Rust 1.100.1, GNU/MinGW local toolchain
-**Scope:** Windows screen/audio capture, GPU-composited program canvas, live preview and live meters, plus a QUIC pairing/transport core. UI wiring, codecs and RTMP output are still future work.
+**Scope:** Windows screen/audio capture, GPU-composited program canvas, live preview and live meters, QUIC pairing/transport, mixer, and a hardware H.264/AAC output path with file recording. Real RTMP publishing and three remote destinations are still untested.
 
 This report follows `16-IMPLEMENTATION-ROADMAP.md` and the Definition of Done in `17-ACCEPTANCE-CRITERIA.md`. It is deliberately conservative: a capability is listed as done only when there is a reproducible command or a captured window.
 
@@ -156,7 +156,7 @@ cargo +stable-x86_64-pc-windows-gnu run -p duocast -- --transport-test
 
 On this machine the GNU toolchain override is required because `rust-toolchain.toml` resolves `stable` to the host MSVC toolchain and Visual Studio Build Tools are absent. CI uses MSVC.
 
-### Test result at Phase 4 core
+### Test result at Phase 6 output slice
 
 ```text
 duocast             3 passed
@@ -165,12 +165,12 @@ duocast-compositor  7 passed (4 of them read pixels back from a real GPU)
 duocast-core       56 passed
 duocast-protocol   30 passed
 duocast-storage    12 passed
-duocast-output      2 passed (hardware encoder selection)
+duocast-output      6 passed (hardware encoder selection, container mapping, live URL join, fatal classification, restart cap)
 duocast-transport  10 passed (QUIC, expiry, rate limit, resume token, certificate pin, audio datagram)
 duocast-session     9 passed (H.264 link, keyframe, RTT/stats, adaptive bitrate, resume, pin fallback, Opus audio, clock offset, Host-restart reconnect)
 duocast-audio      18 passed (gain, mix/limit, mute fade, sine RMS, WAV, Opus, PLC, jitter, clock, drift, resampler)
 duocast-ui          2 passed (monitor hotplug selection)
-total             157 passed, 0 failed
+total             161 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -296,12 +296,56 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 
 | DoD item | Status | Evidence |
 |---|---|---|
-| Hardware H.264 encode | **Partial (output)** | `duocast-output` runs FFmpeg as a sidecar and selects `h264_mf`/`h264_qsv`/`h264_nvenc` (no x264). `--output-test` pushed 60 RGBA frames at 1920×1080@30 through `h264_mf` into FLV: H.264, 60 frames, 117,903 bytes in ~0.6 s. The Agent preview still uses OpenH264. |
-| RTMP publish | Not done | The target accepts `rtmp://` URLs, but only a local FLV file is tested; no platform stream key. |
-| Audio AAC + mux | **Done (file)** | `Publisher::start_with_audio` feeds 48 kHz stereo f32 over a loopback TCP input; FFmpeg encodes AAC 160 kbps and muxes it with H.264. `--output-test` now produces H.264 + AAC, 60 frames, 150,429 bytes. RTMP is not tested. |
-| 3-output fan-out + status/reconnect | Not done | Needs the publisher/status layer. |
-| Recording MKV/MP4 + disk checks | Not done | |
-| Session stats/history | Partial | SQLite tables exist; output sessions are not recorded yet. |
+| Hardware H.264 encode | **Partial (output + UI)** | `duocast-output` runs FFmpeg as a sidecar and selects `h264_mf`/`h264_qsv`/`h264_nvenc` (no x264). `--program-test` read the 1920x1080 program texture back from wgpu, paired it with `MixClock` audio, and fanned out to two files: 60 frames each, H.264 + AAC, 153,454 bytes per file, 0 dropped. The Agent preview still uses OpenH264. |
+| RTMP publish | Partial (URL + retry only) | Go Live builds `rtmp_url + "/" + key` from SQLite/keychain destinations, starts one publisher per output, and retries network failures with 1-15 s backoff. No platform stream key or RTMP server was available, so a real publish is not verified. |
+| Audio AAC + mux | **Done (file + UI)** | `Publisher::start_with_audio` feeds 48 kHz stereo f32 over a loopback TCP input; FFmpeg encodes AAC 160 kbps and muxes it with H.264. `--output-test` produces H.264 + AAC; `--program-test` produced 2 s of 48 kHz stereo AAC; UI Go Live recorded 54 video frames + 48 kHz stereo AAC. |
+| 3-output fan-out + status/reconnect | **Partial** | `LiveSession` owns one publisher per endpoint, a 2-frame queue that drops instead of growing latency, per-output status/restart counters, 1-15 s exponential reconnect capped at 5 attempts, and fatal handling for missing FFmpeg/hardware/recordings. Two simultaneous file outputs were proven; three RTMP targets were not. Each endpoint currently runs its own FFmpeg encoder, so this is frame-level fan-out, not yet one shared encode. |
+| Recording MKV/MP4 + disk checks | **Partial** | Container follows the extension: `.mkv` -> matroska, `.mp4` -> mp4 + faststart, `.flv` -> flv. UI Go Live wrote a 0.92 s 1920x1080@60 MKV (54 frames, AAC 48 kHz stereo, 75,521 bytes). Disk-space thresholds and crash recovery are not implemented. |
+| Session stats/history | Partial | Per-output live status (encoder, frames, restarts, last error) is in the UI and `LiveStatus`. SQLite session history is not written yet. |
+
+### Program output evidence
+
+```bash
+cargo run -p duocast -- --program-test \
+  --program-test-save ./tmp/program-test.flv \
+  --program-test-fanout ./tmp/program-test-fanout.flv \
+  --program-test-seconds 2
+```
+
+Observed on Windows 11 / Intel UHD 770 / Vulkan:
+
+```json
+{
+  "adapter": "Intel(R) UHD Graphics 770",
+  "backend": "Vulkan",
+  "frames": 60,
+  "submitted": 60,
+  "dropped": 0,
+  "audio_samples": 192000,
+  "readback_bytes": 497664000,
+  "outputs": [
+    { "label": "Utama", "encoder": "h264_mf", "frames": 60, "fatal": false },
+    { "label": "Fan-out", "encoder": "h264_mf", "frames": 60, "fatal": false }
+  ],
+  "files": [
+    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 60, "audio_rate": 48000, "audio_channels": 2, "bytes": 153454, "ok": true },
+    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 60, "audio_rate": 48000, "audio_channels": 2, "bytes": 153454, "ok": true }
+  ],
+  "ok": true
+}
+```
+
+The same command with `.mkv` and `.mp4` primary outputs also passed 30 frames with AAC 48 kHz stereo, proving container selection.
+
+UI Go Live path (recording only, no external destination):
+
+```bash
+cargo run -p duocast -- --mode host --auto-live \
+  --screenshot docs/screenshots/host-live-output.png \
+  --screenshot-frames 150 --data-dir ./tmp/live-shot
+```
+
+[host-live-output.png](screenshots/host-live-output.png) shows `LIVE 00:01 · 1/1`, the per-output `Rekaman · h264_mf · 52 frame` row and the Stop button. The finalized MKV was 1920x1080 H.264 + AAC 48 kHz stereo, 54 frames in 0.92 s (60 fps), 75,521 bytes.
 
 ## What is deliberately not done
 
@@ -311,16 +355,14 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | Shared-texture import on DX12/non-Vulkan | Only the Vulkan D3D11 import is implemented; other backends use the 960×540 CPU path | Phase 3 follow-up |
 | Adapter LUID matching | `PowerPreference::LowPower` is a heuristic; mismatched wgpu/WGC adapters fall back to CPU | Phase 3 follow-up |
 | Window capture / DXGI fallback | Monitor WGC only, unchanged from Phase 2 | Phase 2/4 follow-up |
-| RTT/stats/bitrate loop | mDNS, manual IP, reconnect, keyframes, RTT/peer stats, trusted resume and adaptive bitrate work | Phase 4 |
-| Adaptive bitrate | **Done (simple)** | Host controller drops 20% on RTT > 120 ms, fps < 12 or actual > 115% of target (2 s cooldown), and raises 10% after 5 stable samples and 5 s; range 800–4000 kbps. Agent recreates the OpenH264 encoder and forces an IDR. Tests: `adaptive_bitrate_drops_then_recovers`, `host_forces_agent_bitrate` |
-| Hardware H.264 + adaptive bitrate | Software OpenH264 works; NVENC/QSV/MF and bitrate adaptation are not wired | Phase 4 / 6 |
+| Hardware H.264 for the Agent preview | Output uses the FFmpeg `h264_mf` sidecar; the Agent preview still uses OpenH264 software | Phase 6 follow-up |
 | Relay forwarding across NAT | Skeleton only | Phase 7 |
-| Opus transport, jitter buffer, clock sync, mixer DSP | Capture levels only; no encoded media or mix | Phase 5 |
-| AAC encode, RTMP fan-out, recording | H.264 preview exists; output pipeline is UI scaffolding only | Phase 6 |
+| Program output on macOS/Linux | The FFmpeg sidecar path exists but hardware selection was only verified on Windows | Phase 8 |
+| Real RTMP publish + 3 remote outputs | Local file fan-out, status and reconnect logic work; no stream key/server test yet | Phase 6 follow-up |
 | Relay rooms / forwarding | Skeleton refuses to run; health-check only | Phase 7 |
 | Installers, signing, notarization, auto-update | Not started | Phase 9 |
 
-The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phase 6; **Sambung ke Host** explains that pairing/transport are Phase 4. The test pattern remains the deterministic fallback when capture is off.
+The app labels these boundaries: **Go Live** now starts the encoder and shows per-output status; **Sambung ke Host** explains that pairing/transport are Phase 4. The test pattern remains the deterministic fallback when capture is off.
 
 ## Risks / decisions to revisit
 
@@ -343,15 +385,18 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 17. **Adaptive bitrate is heuristic** — it reacts to RTT, fps and the Agent's reported send bitrate, not measured packet loss or an explicit bandwidth probe, and it recreates the OpenH264 encoder on each change. Validate the policy on a real two-machine LAN before trusting the numbers.
 18. **Audio capture is Windows-only and partially validated** — WASAPI auto-convert provides f32 stereo 48 kHz, and the two-second ring test captured 91,680 system frames (played tone) and 77,280 mic frames (silent). Non-48 kHz formats now go through a linear resampler; audio hotplug restarts the audio threads when the default endpoint changes, but a physical device swap is untested. Opus, QUIC datagrams, jitter, gap PLC and the live Agent→Host mixer are validated (`--audio-link-test`, `agent_sends_opus_audio_to_host`, host-clock.png); the mix is clock-paced and sample-slip drift-corrected. Ping/Pong maps the Agent clock, video is held 60 ms, and the estimated A/V skew is -5 ms on loopback, but the clap/beep validation is not done; packet-loss injection is also not tested end-to-end.
 19. **FFmpeg is a sidecar dependency** — the output pipeline needs an external FFmpeg with `h264_mf`/`h264_qsv`/`h264_nvenc`. This lab used `C:\Users\ahdik\.local\bin\ffmpeg.exe`; a shipped build must bundle an LGPL build with notices/source offer or link FFmpeg/Media Foundation. No GPL x264 is selected.
-20. **Output is not wired to the UI** — the publisher runs only in `--output-test`; program-texture readback, Go Live/record buttons, RTMP and fan-out are pending. The audio path uses a loopback TCP input to FFmpeg (f32le → AAC).
+20. **Program readback is synchronous on the UI thread** — each output frame does `copy_texture_to_buffer` + `map_async` + `device.poll(wait)`. At 1920x1080x60 this moved 8.3 MB per frame and still held 60 fps on the lab machine, but a slower GPU/UI could stutter. A dedicated readback thread with a double buffer/fence is the next optimization. The audio path uses a loopback TCP input to FFmpeg (f32le → AAC).
+21. **RTMP and 3 simultaneous destinations are unverified** — the fan-out and reconnect logic is implemented and two file outputs ran concurrently, but no platform stream key, auth failure, or network drop was exercised. Each endpoint currently spawns its own FFmpeg encoder, so the "one encode shared by all outputs" goal is not met yet; the shared encode/tee step is the next Phase 6 change. Treat RTMP as gated until a real key/server test.
 
 ## Next — Phase 6 outputs
 
-1. Feed the 1920×1080 program texture + `MixClock` output into `duocast-output` at 30 fps (GPU readback + audio TCP).
-2. Wire RTMP destinations (keys in the keychain) + Go Live, 3-output fan-out, per-output status and reconnect.
-3. Add recording MKV/MP4, disk checks and session stats.
-4. Bundle or link an LGPL FFmpeg build; remove the PATH dependency.
-5. Hardware H.264 for the Agent preview remains separate (OpenH264 software today).
+1. Replace per-endpoint encoding with one H.264/AAC encode and a packet fan-out (FFmpeg `tee` or a linked encoder), keeping independent muxer status/reconnect.
+2. Run a real RTMP publish to one platform with a throwaway key and verify auth-failure handling.
+3. Exercise three simultaneous outputs (3 RTMP or 2 RTMP + recording) and per-output reconnect/drop behavior.
+4. Add disk-space checks (<5 GB warn, <500 MB stop recording), crash-safe MP4/fragmented option, and session history in SQLite.
+5. Bundle or link an LGPL FFmpeg build; remove the PATH dependency.
+6. Move program readback off the UI thread (fence/double buffer) and measure 1080p60 CPU/GPU cost.
+7. Hardware H.264 for the Agent preview remains separate (OpenH264 software today).
 
 ## Validation remaining
 
