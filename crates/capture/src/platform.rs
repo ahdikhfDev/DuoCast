@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, EDataFlow, IAudioCaptureClient, IAudioClient,
     IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
@@ -88,6 +88,28 @@ impl Drop for ComGuard {
 pub fn list_monitors() -> Vec<MonitorInfo> {
     ensure_dpi_awareness();
     raw_monitors().into_iter().map(|raw| raw.info).collect()
+}
+
+/// Default microphone and render endpoint ids, used to detect device changes.
+pub fn default_audio_ids() -> (Option<String>, Option<String>) {
+    let _com = ComGuard::new();
+    (default_audio_id(eCapture), default_audio_id(eRender))
+}
+
+fn default_audio_id(flow: EDataFlow) -> Option<String> {
+    let enumerator: IMMDeviceEnumerator = unsafe {
+        CoCreateInstance(
+            &MMDeviceEnumerator,
+            None::<&windows::core::IUnknown>,
+            CLSCTX_ALL,
+        )
+    }
+    .ok()?;
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }.ok()?;
+    let id = unsafe { device.GetId() }.ok()?;
+    let text = unsafe { id.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(id.0 as *const std::ffi::c_void)) };
+    text
 }
 
 /// The CLI runs without a window, so Windows would otherwise virtualize monitor

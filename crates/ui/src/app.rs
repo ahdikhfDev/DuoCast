@@ -156,6 +156,8 @@ pub struct DuoCastApp {
     pub selected_monitor: usize,
     pub capture_intent: bool,
     pub monitor_poll_at: Instant,
+    pub audio_device_ids: (Option<String>, Option<String>),
+    pub audio_poll_at: Instant,
     pub capture_stalled: bool,
     pub capture_shared: bool,
     pub shared_imported: bool,
@@ -259,6 +261,8 @@ impl DuoCastApp {
             selected_monitor: 0,
             capture_intent: false,
             monitor_poll_at: Instant::now(),
+            audio_device_ids: CaptureEngine::audio_device_ids(),
+            audio_poll_at: Instant::now(),
             capture_stalled: false,
             capture_shared: false,
             shared_imported: false,
@@ -1058,6 +1062,25 @@ impl DuoCastApp {
             .and_then(|slot| self.shared_texture_ids.get(slot).copied())
     }
 
+    fn poll_audio_devices(&mut self) {
+        if !self.capture_intent || Instant::now() < self.audio_poll_at {
+            return;
+        }
+        self.audio_poll_at = Instant::now() + Duration::from_secs(2);
+        let ids = CaptureEngine::audio_device_ids();
+        if ids == self.audio_device_ids {
+            return;
+        }
+        self.audio_device_ids = ids;
+        if let Some(engine) = self.capture.as_mut() {
+            engine.restart_audio(true, true);
+            self.toast(
+                "Perangkat audio default berubah; capture audio di-restart.",
+                ToastKind::Info,
+            );
+        }
+    }
+
     fn poll_monitors(&mut self) {
         if !self.capture_intent || Instant::now() < self.monitor_poll_at {
             return;
@@ -1699,6 +1722,7 @@ impl eframe::App for DuoCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
+        self.poll_audio_devices();
         self.poll_monitors();
         self.sync_capture(&ctx);
         self.sync_links();

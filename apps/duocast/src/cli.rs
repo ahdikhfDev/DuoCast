@@ -126,6 +126,10 @@ pub struct Cli {
     #[arg(long, value_name = "WAV")]
     pub audio_link_save: Option<PathBuf>,
 
+    /// Phase 5 check: restart audio capture while video keeps running.
+    #[arg(long)]
+    pub audio_restart_test: bool,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,

@@ -258,6 +258,23 @@ impl AudioShared {
         ring.clear();
         samples
     }
+
+    fn reset(&self) {
+        self.mic.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.system.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.mic_active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.system_active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.mic_pcm
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+        self.system_pcm
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,6 +287,7 @@ pub struct CaptureEngine {
     video: Arc<VideoShared>,
     audio: Arc<AudioShared>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    audio_stop: Arc<std::sync::atomic::AtomicBool>,
     video_thread: Option<std::thread::JoinHandle<()>>,
     audio_threads: Vec<std::thread::JoinHandle<()>>,
     monitor: MonitorInfo,
@@ -280,6 +298,11 @@ pub struct CaptureEngine {
 impl CaptureEngine {
     pub fn list_monitors() -> Vec<MonitorInfo> {
         platform::list_monitors()
+    }
+
+    /// Default microphone and render endpoint ids, used to detect hotplug.
+    pub fn audio_device_ids() -> (Option<String>, Option<String>) {
+        platform::default_audio_ids()
     }
 
     pub fn start(
@@ -322,6 +345,7 @@ impl CaptureEngine {
         let video = Arc::new(VideoShared::new(shared_mode));
         let audio = Arc::new(AudioShared::new());
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let audio_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let slot_free = video.slot_flags();
 
         let video_thread = {
@@ -341,13 +365,17 @@ impl CaptureEngine {
 
         let mut audio_threads = Vec::new();
         if with_microphone {
-            match spawn_audio(AudioKind::Mic, Arc::clone(&audio), Arc::clone(&stop)) {
+            match spawn_audio(AudioKind::Mic, Arc::clone(&audio), Arc::clone(&audio_stop)) {
                 Ok(handle) => audio_threads.push(handle),
                 Err(error) => tracing::warn!(%error, "microphone capture unavailable"),
             }
         }
         if with_system_audio {
-            match spawn_audio(AudioKind::System, Arc::clone(&audio), Arc::clone(&stop)) {
+            match spawn_audio(
+                AudioKind::System,
+                Arc::clone(&audio),
+                Arc::clone(&audio_stop),
+            ) {
                 Ok(handle) => audio_threads.push(handle),
                 Err(error) => tracing::warn!(%error, "system audio capture unavailable"),
             }
@@ -367,6 +395,7 @@ impl CaptureEngine {
             video,
             audio,
             stop,
+            audio_stop,
             video_thread: Some(video_thread),
             audio_threads,
             monitor,
@@ -419,11 +448,57 @@ impl CaptureEngine {
         self.video.status()
     }
 
+    pub fn video_running(&self) -> bool {
+        self.video
+            .running
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Restart only the audio threads (video keeps running) after a default
+    /// device change or an endpoint failure.
+    pub fn restart_audio(&mut self, with_microphone: bool, with_system_audio: bool) {
+        self.audio_stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        for handle in self.audio_threads.drain(..) {
+            let _ = handle.join();
+        }
+        self.audio_stop
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.audio.reset();
+        if with_microphone {
+            match spawn_audio(
+                AudioKind::Mic,
+                Arc::clone(&self.audio),
+                Arc::clone(&self.audio_stop),
+            ) {
+                Ok(handle) => self.audio_threads.push(handle),
+                Err(error) => tracing::warn!(%error, "microphone capture unavailable"),
+            }
+        }
+        if with_system_audio {
+            match spawn_audio(
+                AudioKind::System,
+                Arc::clone(&self.audio),
+                Arc::clone(&self.audio_stop),
+            ) {
+                Ok(handle) => self.audio_threads.push(handle),
+                Err(error) => tracing::warn!(%error, "system audio capture unavailable"),
+            }
+        }
+        tracing::info!(
+            microphone = with_microphone,
+            system_audio = with_system_audio,
+            "audio capture restarted"
+        );
+    }
+
     pub fn stop(&mut self) {
         if self.video_thread.is_none() && self.audio_threads.is_empty() {
             return;
         }
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.audio_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(handle) = self.video_thread.take() {
             let _ = handle.join();
         }
@@ -520,6 +595,10 @@ mod platform {
 
     pub fn list_monitors() -> Vec<MonitorInfo> {
         Vec::new()
+    }
+
+    pub fn default_audio_ids() -> (Option<String>, Option<String>) {
+        (None, None)
     }
 
     pub fn run_video(

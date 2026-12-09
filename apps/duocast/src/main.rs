@@ -110,6 +110,19 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if cli.audio_restart_test {
+        let report = audio_restart_test()?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("audio restart test gagal: video berhenti atau audio tidak aktif");
+        }
+        return Ok(());
+    }
+
     if cli.audio_link_test || cli.audio_link_save.is_some() {
         let report = audio_link_test(&cli)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -558,6 +571,36 @@ fn capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
 /// that a self-capture screenshot produces.
 /// End-to-end QUIC check: Host + Agent in one process, pairing approval,
 /// encrypted control and one encrypted video frame.
+fn audio_restart_test() -> anyhow::Result<serde_json::Value> {
+    let mut engine = CaptureEngine::start(0, true, true)
+        .map_err(|error| anyhow::anyhow!("capture start: {error}"))?;
+    std::thread::sleep(Duration::from_millis(600));
+    let before = engine
+        .latest_frame()
+        .map(|frame| frame.sequence)
+        .unwrap_or(0);
+    let ids = CaptureEngine::audio_device_ids();
+    engine.restart_audio(true, true);
+    std::thread::sleep(Duration::from_millis(800));
+    let after = engine
+        .latest_frame()
+        .map(|frame| frame.sequence)
+        .unwrap_or(0);
+    let levels = engine.audio_levels();
+    let video_running = engine.video_running();
+    engine.stop();
+    Ok(serde_json::json!({
+        "ok": video_running && after >= before && (levels.mic_active || levels.system_active),
+        "seq_before": before,
+        "seq_after": after,
+        "video_running": video_running,
+        "mic_active": levels.mic_active,
+        "system_active": levels.system_active,
+        "mic_id": ids.0.is_some(),
+        "render_id": ids.1.is_some(),
+    }))
+}
+
 fn audio_link_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
