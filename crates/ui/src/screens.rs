@@ -701,8 +701,10 @@ pub fn host_right(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                                 .on_hover_text(error);
                             } else if output.live {
                                 ui.label(theme::muted(format!(
-                                    "{} · {} frame",
-                                    output.encoder, output.frames
+                                    "{} · {} frame{}",
+                                    output.encoder,
+                                    output.frames,
+                                    if output.recovered { " · pemulihan" } else { "" }
                                 )));
                             } else if output.frames > 0 {
                                 ui.label(theme::muted(format!(

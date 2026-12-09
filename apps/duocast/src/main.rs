@@ -178,6 +178,19 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if cli.recovery_test {
+        let report = recovery_test(&cli)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("recovery test gagal: output telat tidak pulih");
+        }
+        return Ok(());
+    }
+
     if cli.audio_restart_test {
         let report = audio_restart_test()?;
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -843,7 +856,7 @@ fn run_program(
         if status
             .outputs
             .iter()
-            .all(|output| output.frames >= submitted)
+            .all(|output| output.frames >= submitted || output.recovered)
             || status.outputs.iter().all(|output| output.fatal)
             || Instant::now() >= drain_deadline
         {
@@ -951,6 +964,7 @@ fn outputs_json(status: &duocast_output::LiveStatus) -> Vec<serde_json::Value> {
                 "encoder": output.encoder,
                 "frames": output.frames,
                 "restarts": output.restarts,
+                "recovered": output.recovered,
                 "fatal": output.fatal,
                 "last_error": output.last_error,
             })
@@ -1378,6 +1392,105 @@ fn output_fail_test(_cli: &Cli) -> anyhow::Result<serde_json::Value> {
             "bytes": probe.bytes,
             "codec": probe.codec,
             "audio_codec": probe.audio_codec,
+        },
+        "outputs": outputs_json(&run.status),
+    }))
+}
+
+/// A late RTMP listener must recover while the healthy output keeps going.
+/// Depending on timing FFmpeg's tee waits for the listener, or the per-slave
+/// recovery publisher reconnects it; both are acceptable.
+fn recovery_test(_cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    let directory = std::path::PathBuf::from("./tmp/recovery");
+    std::fs::create_dir_all(&directory)?;
+    let ffmpeg = std::env::var_os("DUOCAST_FFMPEG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"));
+    let healthy_url = "rtmp://127.0.0.1:19451/live/healthy";
+    let late_url = "rtmp://127.0.0.1:19450/live/late";
+    let healthy_path = directory.join("healthy.flv");
+    let late_a_path = directory.join("late-a.flv");
+    let late_b_path = directory.join("late-b.flv");
+    for path in [&healthy_path, &late_a_path, &late_b_path] {
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+    }
+    let mut healthy = spawn_rtmp_listener(&ffmpeg, healthy_url, &healthy_path)?;
+    let mut late_a = spawn_rtmp_listener(&ffmpeg, late_url, &late_a_path)?;
+    let ffmpeg_late = ffmpeg.clone();
+    let late_b_thread = late_b_path.clone();
+    let late_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1_500));
+        let _ = late_a.kill();
+        let _ = late_a.wait();
+        std::thread::sleep(Duration::from_millis(2_000));
+        spawn_rtmp_listener(
+            &ffmpeg_late,
+            "rtmp://127.0.0.1:19450/live/late",
+            &late_b_thread,
+        )
+    });
+
+    let settings = VideoSettings {
+        width: 1280,
+        height: 720,
+        fps: 30,
+        bitrate_kbps: 3_000,
+    };
+    let run = run_program(
+        vec![
+            LiveEndpoint::rtmp("RTMP sehat", healthy_url),
+            LiveEndpoint::rtmp("RTMP telat", late_url),
+        ],
+        &settings,
+        7.0,
+    )?;
+    let mut late = late_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("late listener thread gagal"))??;
+    let (healthy_exited, _) = wait_rtmp_listener(&mut healthy, Duration::from_secs(15));
+    let (late_exited, _) = wait_rtmp_listener(&mut late, Duration::from_secs(15));
+    let healthy_probe = probe_media(&healthy_path)?;
+    let late_probe = probe_media(&late_b_path)?;
+    let late_status = run
+        .status
+        .outputs
+        .iter()
+        .find(|output| output.label == "RTMP telat");
+    let late_recovered = late_status.is_some_and(|output| {
+        output.recovered && output.frames > 10 && output.last_error.is_none()
+    });
+    let recovery_used = late_status.is_some_and(|output| output.recovered);
+    let healthy_ok = healthy_exited && probe_ok(&healthy_probe, &settings, run.frames);
+    let late_ok = late_exited && probe_ok(&late_probe, &settings, 15);
+    let late_json = late_status.map(|output| {
+        serde_json::json!({
+            "frames": output.frames,
+            "restarts": output.restarts,
+            "last_error": output.last_error,
+        })
+    });
+
+    Ok(serde_json::json!({
+        "ok": run.status.shared && late_recovered && healthy_ok && late_ok,
+        "shared": run.status.shared,
+        "frames": run.frames,
+        "submitted": run.submitted,
+        "dropped": run.dropped,
+        "healthy": {
+            "ok": healthy_ok,
+            "exited": healthy_exited,
+            "frames": healthy_probe.frames,
+            "bytes": healthy_probe.bytes,
+        },
+        "late": {
+            "ok": late_ok,
+            "exited": late_exited,
+            "frames": late_probe.frames,
+            "bytes": late_probe.bytes,
+            "recovery_used": recovery_used,
+            "status": late_json,
         },
         "outputs": outputs_json(&run.status),
     }))

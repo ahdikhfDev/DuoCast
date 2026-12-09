@@ -198,6 +198,11 @@ pub struct Cli {
     #[arg(long)]
     pub output_fail_test: bool,
 
+    /// Phase 6 check: a late RTMP listener is recovered without restarting the
+    /// healthy output.
+    #[arg(long)]
+    pub recovery_test: bool,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,

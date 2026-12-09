@@ -76,6 +76,9 @@ pub struct OutputStatus {
     pub live: bool,
     pub fatal: bool,
     pub restarts: u32,
+    /// This endpoint was taken over by its own recovery publisher after the
+    /// shared tee slave failed.
+    pub recovered: bool,
     pub frames: u64,
     pub last_error: Option<String>,
 }
@@ -253,6 +256,7 @@ impl Slot {
             live: self.publisher.is_some(),
             fatal: self.fatal,
             restarts: self.restarts,
+            recovered: false,
             frames: self.frames,
             last_error: self.last_error.clone(),
         }
@@ -284,6 +288,8 @@ fn looks_like_auth_failure(message: &str) -> bool {
 /// destination.
 struct SharedSlot {
     endpoints: Vec<LiveEndpoint>,
+    video: VideoSettings,
+    audio: AudioSettings,
     publisher: Option<Publisher>,
     encoder: String,
     frames: u64,
@@ -292,13 +298,20 @@ struct SharedSlot {
     backoff: Duration,
     last_error: Option<String>,
     endpoint_errors: Vec<Option<String>>,
+    /// A failed tee slave gets its own publisher so it can reconnect without
+    /// restarting the healthy outputs (at the cost of a second encode while it
+    /// recovers).
+    recoveries: Vec<Option<Slot>>,
     fatal: bool,
 }
 
 impl SharedSlot {
-    fn new(endpoints: Vec<LiveEndpoint>) -> Self {
+    fn new(endpoints: Vec<LiveEndpoint>, video: VideoSettings, audio: AudioSettings) -> Self {
+        let count = endpoints.len();
         Self {
             endpoints,
+            video,
+            audio,
             publisher: None,
             encoder: String::new(),
             frames: 0,
@@ -306,7 +319,8 @@ impl SharedSlot {
             retry_at: None,
             backoff: RETRY_INITIAL,
             last_error: None,
-            endpoint_errors: Vec::new(),
+            endpoint_errors: vec![None; count],
+            recoveries: (0..count).map(|_| None).collect(),
             fatal: false,
         }
     }
@@ -327,6 +341,10 @@ impl SharedSlot {
                 self.publisher = Some(publisher);
                 self.last_error = None;
                 self.endpoint_errors = vec![None; self.endpoints.len()];
+                for slot in self.recoveries.iter_mut().flatten() {
+                    slot.finish();
+                }
+                self.recoveries = (0..self.endpoints.len()).map(|_| None).collect();
                 self.backoff = RETRY_INITIAL;
                 tracing::info!(
                     outputs = self.endpoints.len(),
@@ -344,6 +362,10 @@ impl SharedSlot {
         self.last_error = Some(message.clone());
         self.publisher = None;
         self.endpoint_errors = vec![None; self.endpoints.len()];
+        for slot in self.recoveries.iter_mut().flatten() {
+            slot.finish();
+        }
+        self.recoveries = (0..self.endpoints.len()).map(|_| None).collect();
         // Restarting a tee session truncates local recordings, so only retry
         // when every endpoint is a network destination.
         let retryable = self.endpoints.iter().all(|endpoint| endpoint.retry);
@@ -374,7 +396,25 @@ impl SharedSlot {
         }
     }
 
+    fn start_recovery(&mut self, index: usize, now: Instant) {
+        if !self.endpoints[index].retry || self.recoveries[index].is_some() {
+            return;
+        }
+        let mut slot = Slot::new(self.endpoints[index].clone());
+        slot.try_start(&self.video, &self.audio, now);
+        self.recoveries[index] = Some(slot);
+        tracing::warn!(
+            output = %self.endpoints[index].label,
+            "starting recovery publisher"
+        );
+    }
+
     fn publish(&mut self, rgba: &[u8], audio: &[f32], now: Instant) {
+        // Recovers keep running even if the tee process is between retries.
+        for slot in self.recoveries.iter_mut().flatten() {
+            slot.ensure_retry(&self.video, &self.audio, now);
+            slot.publish(rgba, audio, now);
+        }
         let Some(publisher) = self.publisher.as_mut() else {
             return;
         };
@@ -394,6 +434,22 @@ impl SharedSlot {
                     if logs.contains("All tee outputs failed") {
                         self.fail(OutputError::Ffmpeg("semua output tee gagal".into()), now);
                         return;
+                    }
+                    let mut recover = Vec::new();
+                    for line in logs.lines() {
+                        if let Some(rest) = line.split("Slave muxer #").nth(1)
+                            && let Some(digits) =
+                                rest.split(|value: char| !value.is_ascii_digit()).next()
+                            && let Ok(index) = digits.parse::<usize>()
+                            && index < self.endpoints.len()
+                            && self.endpoint_errors[index].is_none()
+                        {
+                            self.endpoint_errors[index] =
+                                Some("tee slave gagal; mencoba publisher pemulihan".to_owned());
+                            if self.endpoints[index].kind == LiveOutputKind::Rtmp {
+                                recover.push(index);
+                            }
+                        }
                     }
                     for (index, endpoint) in self.endpoints.iter().enumerate() {
                         if self.endpoint_errors[index].is_some() {
@@ -418,10 +474,18 @@ impl SharedSlot {
                                     format!("rekaman gagal; stream tetap berjalan ({needle})")
                                 }
                                 LiveOutputKind::Rtmp => {
-                                    format!("tee slave gagal; restart Go Live ({needle})")
+                                    format!(
+                                        "tee slave gagal; mencoba publisher pemulihan ({needle})"
+                                    )
                                 }
                             });
+                            if endpoint.kind == LiveOutputKind::Rtmp {
+                                recover.push(index);
+                            }
                         }
+                    }
+                    for index in recover {
+                        self.start_recovery(index, now);
                     }
                 }
             }
@@ -430,6 +494,9 @@ impl SharedSlot {
     }
 
     fn finish(&mut self) {
+        for slot in self.recoveries.iter_mut().flatten() {
+            slot.finish();
+        }
         if let Some(publisher) = self.publisher.take()
             && let Err(error) = publisher.finish()
         {
@@ -442,6 +509,11 @@ impl SharedSlot {
             .iter()
             .enumerate()
             .map(|(index, endpoint)| {
+                if let Some(recovery) = self.recoveries.get(index).and_then(Option::as_ref) {
+                    let mut status = recovery.status();
+                    status.recovered = true;
+                    return status;
+                }
                 let endpoint_error = self.endpoint_errors.get(index).cloned().flatten();
                 OutputStatus {
                     label: endpoint.label.clone(),
@@ -450,6 +522,7 @@ impl SharedSlot {
                     live: self.publisher.is_some() && endpoint_error.is_none(),
                     fatal: self.fatal,
                     restarts: self.restarts,
+                    recovered: false,
                     frames: self.frames,
                     last_error: endpoint_error.or_else(|| self.last_error.clone()),
                 }
@@ -465,7 +538,7 @@ fn shared_worker_loop(
     audio: AudioSettings,
     status: Arc<Mutex<LiveStatus>>,
 ) {
-    let mut slot = SharedSlot::new(endpoints);
+    let mut slot = SharedSlot::new(endpoints, video.clone(), audio.clone());
     slot.try_start(&video, &audio, Instant::now());
     publish_shared(&status, &slot);
 
@@ -532,6 +605,7 @@ impl LiveSession {
                     live: false,
                     fatal: false,
                     restarts: 0,
+                    recovered: false,
                     frames: 0,
                     last_error: None,
                 })
