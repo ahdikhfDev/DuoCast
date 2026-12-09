@@ -386,15 +386,28 @@ impl SharedSlot {
                         if self.endpoint_errors[index].is_some() {
                             continue;
                         }
-                        let OutputTarget::Rtmp(url) = &endpoint.target else {
-                            continue;
+                        let needle = match &endpoint.target {
+                            OutputTarget::Rtmp(url) => url.clone(),
+                            OutputTarget::File(path) => path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
                         };
+                        if needle.is_empty() {
+                            continue;
+                        }
                         if logs
                             .lines()
-                            .any(|line| line.contains("error opening") && line.contains(url))
+                            .any(|line| line.contains("error opening") && line.contains(&needle))
                         {
-                            self.endpoint_errors[index] =
-                                Some(format!("tee slave gagal; restart Go Live ({url})"));
+                            self.endpoint_errors[index] = Some(match endpoint.kind {
+                                LiveOutputKind::Recording => {
+                                    format!("rekaman gagal; stream tetap berjalan ({needle})")
+                                }
+                                LiveOutputKind::Rtmp => {
+                                    format!("tee slave gagal; restart Go Live ({needle})")
+                                }
+                            });
                         }
                     }
                 }

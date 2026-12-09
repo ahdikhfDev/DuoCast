@@ -165,6 +165,19 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if cli.output_fail_test {
+        let report = output_fail_test(&cli)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("output failure test gagal: slave rusak menghentikan output sehat");
+        }
+        return Ok(());
+    }
+
     if cli.audio_restart_test {
         let report = audio_restart_test()?;
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1308,6 +1321,64 @@ fn rtmp_fanout_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
         "submitted": run.submitted,
         "dropped": run.dropped,
         "listeners": reports,
+        "outputs": outputs_json(&run.status),
+    }))
+}
+
+/// A tee slave that cannot open its recording must be isolated: the healthy
+/// output keeps receiving frames and the broken one is flagged.
+fn output_fail_test(_cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    let settings = VideoSettings {
+        width: 1280,
+        height: 720,
+        fps: 30,
+        bitrate_kbps: 3_000,
+    };
+    let good_path = std::path::PathBuf::from("./tmp/tee-fail-ok.flv");
+    if good_path.exists() {
+        std::fs::remove_file(&good_path)?;
+    }
+    let run = run_program(
+        vec![
+            LiveEndpoint::recording("Rekaman rusak", std::path::PathBuf::from("./tmp")),
+            LiveEndpoint::recording("Rekaman valid", good_path.clone()),
+        ],
+        &settings,
+        1.0,
+    )?;
+    let bad = run
+        .status
+        .outputs
+        .iter()
+        .find(|output| output.label == "Rekaman rusak");
+    let good = run
+        .status
+        .outputs
+        .iter()
+        .find(|output| output.label == "Rekaman valid");
+    let probe = probe_media(&good_path)?;
+    let bad_flagged = bad.is_some_and(|output| output.last_error.is_some());
+    let good_ok = good.is_some_and(|output| {
+        output.last_error.is_none() && output.frames >= run.frames && !output.fatal
+    }) && probe_ok(&probe, &settings, run.frames);
+
+    Ok(serde_json::json!({
+        "ok": run.status.shared && bad_flagged && good_ok,
+        "shared": run.status.shared,
+        "frames": run.frames,
+        "submitted": run.submitted,
+        "dropped": run.dropped,
+        "bad_output": {
+            "flagged": bad_flagged,
+            "error": bad.and_then(|output| output.last_error.clone()),
+        },
+        "good_output": {
+            "ok": good_ok,
+            "frames": good.map(|output| output.frames),
+            "bytes": probe.bytes,
+            "codec": probe.codec,
+            "audio_codec": probe.audio_codec,
+        },
         "outputs": outputs_json(&run.status),
     }))
 }

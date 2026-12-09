@@ -194,6 +194,10 @@ pub struct Cli {
     #[arg(long, value_name = "SECS", default_value_t = 2.0)]
     pub rtmp_fanout_seconds: f64,
 
+    /// Phase 6 check: a broken recording slave must not stop the healthy output.
+    #[arg(long)]
+    pub output_fail_test: bool,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,

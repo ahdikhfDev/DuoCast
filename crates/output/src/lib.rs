@@ -469,7 +469,7 @@ fn build_tee_spec(targets: &[OutputTarget]) -> Result<String, OutputError> {
         match target {
             OutputTarget::File(path) => {
                 slaves.push(format!(
-                    "[f={}]{}",
+                    "[f={}:onfail=ignore]{}",
                     muxer_for_path(path).0,
                     escape_tee_url(path)
                 ));
@@ -552,7 +552,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             spec,
-            "[f=flv:onfail=ignore]rtmp://host/app/key|[f=matroska]C\\:/Users/me/rec.mkv|[f=flv]./tmp/out.flv"
+            "[f=flv:onfail=ignore]rtmp://host/app/key|[f=matroska:onfail=ignore]C\\:/Users/me/rec.mkv|[f=flv:onfail=ignore]./tmp/out.flv"
         );
         assert!(build_tee_spec(&[OutputTarget::File("one.flv".into())]).is_err());
     }

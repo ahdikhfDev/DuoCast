@@ -300,7 +300,7 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | RTMP publish | **Partial (loopback proven)** | Go Live builds `rtmp_url + "/" + key` from SQLite/keychain destinations. `--rtmp-test` runs one shared encode to a real FFmpeg RTMP listener, a deliberately dead RTMP slave, and a local MKV: the dead slave was flagged while the good RTMP and recording stayed live. `--rtmp-fanout-test` sent one encode to **three** RTMP listeners (ports 19400-19402): each received 60 H.264 frames + AAC 48 kHz stereo (about 154,098 bytes), 0 dropped. An external platform auth test is still missing. |
 | Audio AAC + mux | **Done (file + UI)** | `Publisher::start_with_audio` feeds 48 kHz stereo f32 over a loopback TCP input; FFmpeg encodes AAC 160 kbps and muxes it with H.264. `--output-test` produces H.264 + AAC; `--program-test` produced 2 s of 48 kHz stereo AAC; UI Go Live recorded 54 video frames + 48 kHz stereo AAC. In shared mode the same AAC packets go to all tee slaves. |
 | 3-output fan-out + status/reconnect | **Partial** | `LiveSession` uses FFmpeg tee for 2-4 endpoints: one H.264/AAC encode, RTMP slaves with `onfail=ignore`, 2-frame queue, per-output status rows, session-level reconnect with 1-15 s backoff (5 attempts). Verified with three byte-identical files and with three loopback RTMP listeners (60 frames each). A single endpoint keeps the independent publisher with per-output reconnect. Shared sessions that include a local recording do not retry automatically (a restart would truncate the file), and a rejected RTMP slave is flagged but only re-added when Go Live restarts. |
-| Recording MKV/MP4 + disk checks | **Partial** | Container follows the extension: `.mkv` -> matroska, `.mp4` -> mp4, `.flv` -> flv. UI Go Live wrote a 0.92 s 1920x1080@60 MKV (54 frames, AAC 48 kHz stereo, 75,521 bytes). Before recording, Windows free-space is checked: <5 GB adds a warning, <500 MB skips recording while streaming continues. Tee-mode MP4 skips faststart; crash recovery/fragmented MP4 is not implemented. |
+| Recording MKV/MP4 + disk checks | **Partial** | Container follows the extension: `.mkv` -> matroska, `.mp4` -> mp4, `.flv` -> flv. UI Go Live wrote a 0.92 s 1920x1080@60 MKV (54 frames, AAC 48 kHz stereo, 75,521 bytes). Before recording, Windows free-space is checked: <5 GB adds a warning, <500 MB skips recording. In shared tee mode every slave uses `onfail=ignore`, so a failed/broken recording is flagged while the other outputs keep running (`--output-fail-test`: 30 frames to the healthy file, broken slave flagged). Tee-mode MP4 skips faststart; runtime disk-full recovery and fragmented MP4 are not implemented. |
 | Session stats/history | **Done (basic)** | Go Live calls `start_session` on success and `finish_session` on Stop or window close (Drop finalizes the recording). `avg_fps`, target bitrate, dropped frames and output errors are stored; each output error is logged as a `session_events` row. A UI history screen is not built yet. |
 
 ### Program output evidence
@@ -357,6 +357,14 @@ cargo run -p duocast -- --rtmp-fanout-test
 ```
 
 Observed: `shared: true`, 60 submitted frames, 0 dropped. Three listeners on `127.0.0.1:19400-19402` each received 1920x1080 H.264 + AAC 48 kHz stereo, 60 frames, about 154,098 bytes, and exited normally; all three reports were `ok: true`. This is the Phase 6 three-output requirement exercised over the real RTMP/FLV network path, still without an external platform account.
+
+Recording failure isolation:
+
+```bash
+cargo run -p duocast -- --output-fail-test
+```
+
+Observed: one deliberately broken recording slave (a directory path) was flagged `rekaman gagal; stream tetap berjalan (tmp)`, while the healthy recording still received 30 frames (H.264 + AAC, 59,954 bytes). This covers the "disk/recording failure must not stop the stream" requirement at the tee level; a runtime free-space monitor is still pending.
 
 UI Go Live path (recording only, no external destination):
 
