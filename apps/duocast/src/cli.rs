@@ -90,6 +90,14 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub discover_test: bool,
 
+    /// Phase 5 mixer check: mix deterministic tones and report peak/RMS.
+    #[arg(long)]
+    pub audio_mix_test: bool,
+
+    /// Save the mixed test tones to a 16-bit WAV.
+    #[arg(long, value_name = "WAV")]
+    pub audio_mix_save: Option<PathBuf>,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,

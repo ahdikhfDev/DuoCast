@@ -4,7 +4,7 @@
 
 **Dua layar. Satu studio.** A native Rust desktop app that captures a PC and a laptop, composes them on one 1920×1080 canvas, mixes their audio, and streams to up to three RTMP destinations from a single encode.
 
-> Status: **Phase 0–3 complete, Phase 4 Host ↔ Agent link.** The native UI, Windows screen capture, WASAPI mic/loopback meters, GPU compositor/program texture, scene model, protocol/crypto, local storage and settings are implemented and tested. A Host and Agent can discover each other on the LAN with mDNS, pair with a 6-digit code, show the SAS approval, and stream a live 960×540 H.264 preview of the Agent screen into the Host compositor over QUIC. Hardware encode and RTMP output are the next steps. See [implementation status](docs/IMPLEMENTATION-STATUS.md).
+> Status: **Phase 0–4 complete except hardware H.264 and two-machine LAN validation; Phase 5 audio mixer core started.** The native UI, Windows screen capture, WASAPI mic/loopback meters, GPU compositor/program texture, scene model, protocol/crypto, local storage and settings are implemented and tested. A Host and Agent can discover each other on the LAN with mDNS, pair with a 6-digit code, show the SAS approval, and stream a live 960×540 H.264 preview of the Agent screen into the Host compositor over QUIC. A deterministic 48 kHz stereo mixer with gain, 20 ms fades, a −1 dBFS ceiling and peak/RMS is implemented. Hardware encode and RTMP output are the next steps. See [implementation status](docs/IMPLEMENTATION-STATUS.md).
 
 ![DuoCast Host studio with live screen capture](docs/screenshots/host-live.png)
 
@@ -15,6 +15,7 @@
 - **Zero-copy capture on Vulkan** — WGC writes a 3-slot ring of 1920×1080 D3D11 shared textures; the wgpu compositor imports the NT handles and samples them directly. D3D11 event queries and wgpu submission callbacks keep producer and consumer from overwriting a slot in use. Other backends fall back to the 960×540 CPU path.
 - **GPU compositor** — a wgpu render pass composites host + laptop sources into a 1920×1080 program texture with z-order, contain/cover, crop, rotation and opacity. The preview samples that same texture through egui-wgpu, so it is not recomposited on the CPU.
 - **Live system audio meters** — WASAPI microphone + default-render loopback, peak meters mapped to a −60…0 dB scale. The lab capture showed the system meter moving while audio played.
+- **Audio mixer core** — `duocast-audio` mixes mic + PC + laptop as interleaved 48 kHz stereo f32, with dB gain, 20 ms gain/mute fades, a −1 dBFS ceiling limiter, peak/RMS meters and a PCM16 WAV writer. It is not wired to WASAPI capture or Opus yet.
 - **Host studio** — scene presets (side-by-side, PiP, focus host/laptop, stack), program canvas, drag/resize with 8 px snap, safe-area guides, keyboard shortcuts, audio mixer with gain/mute/limiter, output management, recording settings and a live status strip.
 - **Agent share shell** — source preview, monitor selector, system/mic audio toggles, capture consent state, pairing code entry, relay address and a red capture indicator.
 - **Pairing-ready protocol** — control messages v1 (MessagePack + `u32` framing), X25519 → HKDF → ChaCha20-Poly1305, six-character SAS, media headers for H.264/Opus, AEAD framing and a 1024-packet replay window.
@@ -24,7 +25,7 @@
 - **Deterministic test source** — SMPTE-style bars, moving box, A/V sync flash, timecode and a 1 kHz beep every second, all generated in code.
 - **Operational hygiene** — config repair with backup, atomic saves, single-instance lock, rolling JSON logs, redacted diagnostics, `--no-ui` headless checks and a development screenshot flag.
 - **Pairing hygiene** — 10-minute room code, countdown + “Kode baru” in the Host panel, and a 10-minute block after five wrong codes from the same IP.
-- **Quality gates** - 132 unit/property/GPU/QUIC/link/reconnect/security tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
+- **Quality gates** - 137 unit/property/GPU/QUIC/link/reconnect/security/audio tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
 
 ![Role picker](docs/screenshots/role-select.png)
 
@@ -66,6 +67,9 @@ cargo run -p duocast -- --shared-capture-test --shared-capture-save ./tmp/shared
 # Phase 4 transport check: Host + Agent over QUIC loopback
 cargo run -p duocast -- --transport-test
 
+# Phase 5 mixer check: 440 Hz + 880 Hz at -6 dB, peak/RMS + WAV
+cargo run -p duocast -- --audio-mix-test --audio-mix-save ./tmp/audio-mix.wav
+
 # mDNS discovery check (run while a Host is pairing)
 cargo run -p duocast -- --discover-test
 
@@ -95,6 +99,7 @@ apps/
 crates/
   capture/          Windows WGC/D3D11 capture + WASAPI mic/loopback meters
   compositor/       wgpu program-texture compositor, fit/crop/rotation, GPU tests
+  audio/            48 kHz stereo mixer, gain/fade, ceiling limiter, meters
   core/             config, paths, layout maths, scene model, stats, test pattern
   protocol/         control messages, crypto, media framing, replay window
   transport/        QUIC pairing/session, TLS, encrypted control + video streams
@@ -105,7 +110,7 @@ docs/               planning baseline + implementation status
 assets/             DuoCast icon, bundled fonts and licenses
 ```
 
-The design follows the planning set's separation: capture → compose → one encode → RTMP fan-out. On Windows/Vulkan, WGC frames stay on the GPU and feed the compositor through a shared-texture ring; when the backend or adapter cannot import them, the app falls back to one 960×540 upload per frame. The GPU then composes the 1920×1080 program texture that the preview reads. On the Agent side, OpenH264 encodes the CPU capture and sends it over the encrypted QUIC frame envelope; the Host decodes it into the laptop source. mDNS finds the Host on the LAN, and the Agent auto-reconnects with backoff if the Host restarts. Hardware encode is the remaining Phase 4 work. The UI never invents a live state; phases are surfaced in the interface and in [IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
+The design follows the planning set's separation: capture → compose → one encode → RTMP fan-out. On Windows/Vulkan, WGC frames stay on the GPU and feed the compositor through a shared-texture ring; when the backend or adapter cannot import them, the app falls back to one 960×540 upload per frame. The GPU then composes the 1920×1080 program texture that the preview reads. On the Agent side, OpenH264 encodes the CPU capture and sends it over the encrypted QUIC frame envelope; the Host decodes it into the laptop source. mDNS finds the Host on the LAN, and the Agent auto-reconnects with backoff if the Host restarts. Hardware encode is deferred to the FFmpeg/Phase 6 integration. The UI never invents a live state; phases are surfaced in the interface and in [IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
 
 ## Documentation
 

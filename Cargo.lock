@@ -1184,6 +1184,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "duocast-audio",
  "duocast-capture",
  "duocast-compositor",
  "duocast-core",
@@ -1204,6 +1205,10 @@ dependencies = [
  "tracing-subscriber",
  "wgpu",
 ]
+
+[[package]]
+name = "duocast-audio"
+version = "0.1.0"
 
 [[package]]
 name = "duocast-capture"

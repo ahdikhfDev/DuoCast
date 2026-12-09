@@ -1,5 +1,7 @@
 # 07 — Audio Engine
 
+> Status (2026-12-09): the mixer core exists in `crates/audio` (3-channel 48 kHz stereo f32, dB gain, 20 ms fades, −1 dBFS ceiling, peak/RMS, PCM16 WAV evidence). WASAPI still captures meters only; PCM ring buffers, resampling, Opus and the jitter buffer are the next slices. The limiter is a hard clamp until the 5 ms lookahead lands.
+
 ## Channels
 
 | Channel | Sumber | Format internal | Default |

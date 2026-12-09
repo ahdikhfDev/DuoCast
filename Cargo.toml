@@ -5,6 +5,7 @@ members = [
     "apps/relay",
     "crates/capture",
     "crates/compositor",
+    "crates/audio",
     "crates/core",
     "crates/protocol",
     "crates/session",
@@ -23,6 +24,7 @@ license = "LicenseRef-Proprietary"
 duocast-capture = { path = "crates/capture" }
 duocast-compositor = { path = "crates/compositor" }
 duocast-core = { path = "crates/core" }
+duocast-audio = { path = "crates/audio" }
 duocast-protocol = { path = "crates/protocol" }
 duocast-session = { path = "crates/session" }
 duocast-storage = { path = "crates/storage" }

@@ -17,6 +17,9 @@ use fs2::FileExt;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
+use duocast_audio::{
+    ChannelConfig, LIMIT, Mixer, SAMPLE_RATE as AUDIO_SAMPLE_RATE, encode_pcm16_wav, tone_stereo,
+};
 use duocast_capture::{CaptureEngine, CaptureStatus};
 use duocast_compositor::{Compositor, SharedHostTexture};
 use duocast_core::config::Config;
@@ -102,6 +105,19 @@ fn run() -> anyhow::Result<()> {
             .unwrap_or(false)
         {
             anyhow::bail!("tidak ada Host DuoCast ditemukan di LAN");
+        }
+        return Ok(());
+    }
+
+    if cli.audio_mix_test || cli.audio_mix_save.is_some() {
+        let report = audio_mix_test(&cli)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("audio mix test gagal: peak/rms di luar batas");
         }
         return Ok(());
     }
@@ -502,6 +518,45 @@ fn capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
 /// that a self-capture screenshot produces.
 /// End-to-end QUIC check: Host + Agent in one process, pairing approval,
 /// encrypted control and one encrypted video frame.
+fn audio_mix_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    let frames = AUDIO_SAMPLE_RATE as usize / 2;
+    let mut mic = Vec::with_capacity(frames * 2);
+    let mut pc = Vec::with_capacity(frames * 2);
+    let mut mic_phase = 0.0;
+    let mut pc_phase = 0.0;
+    tone_stereo(440.0, 0.5, frames, &mut mic, &mut mic_phase);
+    tone_stereo(880.0, 0.25, frames, &mut pc, &mut pc_phase);
+    let laptop = vec![0.0f32; frames * 2];
+
+    let mut mixer = Mixer::new();
+    mixer.set_configs(
+        ChannelConfig::new(-6.0, false),
+        ChannelConfig::new(-6.0, false),
+        ChannelConfig::new(-6.0, false),
+    );
+    let mut out = vec![0.0f32; frames * 2];
+    let levels = mixer.mix(&mic, &pc, &laptop, &mut out);
+
+    let wav_path = cli.audio_mix_save.as_ref().map(|path| {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        std::fs::write(path, encode_pcm16_wav(&out)).ok();
+        path.display().to_string()
+    });
+
+    Ok(serde_json::json!({
+        "ok": levels.mix.peak <= LIMIT + 1e-6 && levels.mix.rms > 0.1,
+        "frames": frames,
+        "sample_rate": AUDIO_SAMPLE_RATE,
+        "peak": levels.mix.peak,
+        "rms": levels.mix.rms,
+        "mic_rms": levels.mic.rms,
+        "pc_rms": levels.pc.rms,
+        "wav": wav_path,
+    }))
+}
+
 fn discover_test() -> anyhow::Result<serde_json::Value> {
     let discovery = Discovery::start(Duration::from_secs(2))?;
     let started = Instant::now();

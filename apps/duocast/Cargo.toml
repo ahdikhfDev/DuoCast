@@ -15,6 +15,7 @@ path = "src/main.rs"
 duocast-capture.workspace = true
 duocast-compositor.workspace = true
 duocast-core.workspace = true
+duocast-audio.workspace = true
 duocast-protocol.workspace = true
 duocast-session.workspace = true
 duocast-transport.workspace = true
