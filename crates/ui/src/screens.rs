@@ -704,6 +704,11 @@ pub fn host_right(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                                     "{} · {} frame",
                                     output.encoder, output.frames
                                 )));
+                            } else if output.frames > 0 {
+                                ui.label(theme::muted(format!(
+                                    "selesai · {} frame",
+                                    output.frames
+                                )));
                             } else {
                                 ui.label(theme::muted("menunggu"));
                             }

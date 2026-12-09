@@ -974,8 +974,8 @@ fn program_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
 
     let mut files = Vec::new();
     let mut all_ok = true;
-    for path in output_paths {
-        let probe = probe_media(&path)?;
+    for path in &output_paths {
+        let probe = probe_media(path)?;
         let file_ok = probe_ok(&probe, &settings, run.frames);
         all_ok &= file_ok;
         files.push(serde_json::json!({
@@ -991,14 +991,26 @@ fn program_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
             "bytes": probe.bytes,
         }));
     }
+    let identical_bytes = if output_paths.len() > 1 {
+        let first = std::fs::read(&output_paths[0])?;
+        output_paths[1..].iter().all(|path| {
+            std::fs::read(path)
+                .map(|bytes| bytes == first)
+                .unwrap_or(false)
+        })
+    } else {
+        true
+    };
 
     let frames_ok =
         run.submitted == run.frames && run.dropped == 0 && run.status.frames_dropped == 0;
     let audio_ok = run.status.audio_samples == run.frames * run.target as u64;
 
     Ok(serde_json::json!({
-        "ok": all_ok && frames_ok && audio_ok
+        "ok": all_ok && frames_ok && audio_ok && identical_bytes
             && run.status.outputs.iter().all(|output| !output.fatal && output.frames >= run.frames),
+        "shared": run.status.shared,
+        "identical_bytes": identical_bytes,
         "adapter": run.adapter,
         "backend": run.backend,
         "seconds": seconds,
@@ -1027,6 +1039,10 @@ fn rtmp_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     let path = cli.rtmp_test_save.clone();
     if path.exists() {
         std::fs::remove_file(&path)?;
+    }
+    let record_path = cli.rtmp_test_record.clone();
+    if record_path.exists() {
+        std::fs::remove_file(&record_path)?;
     }
     let settings = VideoSettings {
         width: 1920,
@@ -1060,7 +1076,14 @@ fn rtmp_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     // Give the listener time to bind before the publisher connects.
     std::thread::sleep(Duration::from_millis(1_000));
     let run = run_program(
-        vec![LiveEndpoint::rtmp("RTMP loopback", url.clone())],
+        vec![
+            LiveEndpoint::rtmp("RTMP loopback", url.clone()),
+            LiveEndpoint::rtmp(
+                "RTMP sengaja gagal",
+                "rtmp://127.0.0.1:1/live/bad".to_owned(),
+            ),
+            LiveEndpoint::recording("Rekaman", record_path.clone()),
+        ],
         &settings,
         seconds,
     )?;
@@ -1086,13 +1109,27 @@ fn rtmp_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
 
     let probe = probe_media(&path)?;
     let file_ok = probe_ok(&probe, &settings, run.frames);
+    let record_probe = probe_media(&record_path)?;
+    let record_ok = probe_ok(&record_probe, &settings, run.frames);
+    let bad = run
+        .status
+        .outputs
+        .iter()
+        .find(|output| output.label == "RTMP sengaja gagal");
+    let bad_failed = bad.is_some_and(|output| output.last_error.is_some());
+    let healthy_ok = run
+        .status
+        .outputs
+        .iter()
+        .filter(|output| output.label != "RTMP sengaja gagal")
+        .all(|output| !output.fatal && output.last_error.is_none() && output.frames >= run.frames);
 
     Ok(serde_json::json!({
-        "ok": file_ok
+        "ok": file_ok && record_ok && bad_failed && healthy_ok
             && run.submitted == run.frames
-            && run.dropped == 0
-            && run.status.outputs.iter().all(|output| !output.fatal && output.frames >= run.frames),
+            && run.dropped == 0,
         "url": url,
+        "shared": run.status.shared,
         "adapter": run.adapter,
         "backend": run.backend,
         "seconds": seconds,
@@ -1102,6 +1139,21 @@ fn rtmp_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
         "listener_exited": server_exited,
         "listener_log": listener_log.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>(),
         "outputs": outputs_json(&run.status),
+        "failed_output": {
+            "ok": bad_failed,
+            "label": bad.map(|output| output.label.clone()),
+            "error": bad.and_then(|output| output.last_error.clone()),
+        },
+        "recording": {
+            "path": record_path.display().to_string(),
+            "ok": record_ok,
+            "codec": record_probe.codec,
+            "audio_codec": record_probe.audio_codec,
+            "width": record_probe.width,
+            "height": record_probe.height,
+            "frames": record_probe.frames,
+            "bytes": record_probe.bytes,
+        },
         "file": {
             "path": path.display().to_string(),
             "ok": file_ok,

@@ -1569,7 +1569,12 @@ impl DuoCastApp {
                     }
                 }
                 let count = self.live_status.outputs.len();
-                let mut message = format!("Go Live: {count} output memakai program yang sama.");
+                let mode = if self.live_status.shared {
+                    "satu encode, tee ke semua output"
+                } else {
+                    "encoder terpisah per output"
+                };
+                let mut message = format!("Go Live: {count} output ({mode}).");
                 if !self.capture_active() {
                     message.push_str(" Capture belum aktif; test pattern yang dikirim.");
                 }

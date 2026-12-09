@@ -1,6 +1,6 @@
 # 08 — Encoding & Streaming Outputs
 
-> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture back from wgpu, pairs each frame with `MixClock` stereo audio, and fans out to up to three RTMP destinations plus one local recording. `--program-test` verified three simultaneous files at 1920x1080@30 with H.264 + AAC, 60 frames each and zero drops; `--rtmp-test` published 60 frames over real RTMP to an FFmpeg listener; UI Go Live recorded a 1920x1080@60 MKV. External platform auth and three simultaneous remote destinations remain untested.
+> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture back from wgpu, pairs each frame with `MixClock` stereo audio, and uses one FFmpeg tee process for 2-4 endpoints, so the program is encoded once and the same packets reach every target. `--program-test` verified three byte-identical 1920x1080@30 files (60 frames each, zero drops); `--rtmp-test` published the same encode to a real RTMP listener plus a local MKV; UI Go Live recorded a 1920x1080@60 MKV. External platform auth and three simultaneous remote destinations remain untested.
 
 ## Goal
 
@@ -26,13 +26,13 @@ audio_mix (48kHz stereo)
 
 ### Implemented sidecar slice (2026-12-09)
 
-- `duocast-output::LiveSession` owns one FFmpeg child per endpoint. The UI submits the composed RGBA frame (read back from the program texture) plus exactly one frame of `MixClock` stereo audio; the worker writes the same bytes to every publisher.
-- This means the current slice **re-encodes per endpoint** (H.264 + AAC in each FFmpeg). Three simultaneous 1080p30 files were verified; a single encoder with shared packets/tee and per-output muxing is still the target for 3 RTMP outputs.
+- `duocast-output::LiveSession` uses one FFmpeg child with the `tee` muxer when 2-4 endpoints are active. The UI submits the composed RGBA frame (read back from the program texture) plus exactly one frame of `MixClock` stereo audio; the one process encodes H.264/AAC once and muxes the same packets to every slave. Three 1080p30 files were byte-identical.
+- A single endpoint keeps the independent publisher (one FFmpeg, per-output reconnect). Shared tee sessions use `onfail=ignore` for RTMP slaves, so one rejected ingest does not stop the others, but the failed slave is only re-added when Go Live restarts. If a recording is part of the shared session, automatic retry is disabled because restarting would truncate the file.
 - The queue is two frames deep. If an output falls behind, frames are dropped and counted instead of growing latency.
-- Network failures retry with 1/2/4/8/15 s backoff and stop after 5 attempts; missing FFmpeg, no hardware encoder, and local recording failures are fatal (a recording retry would overwrite the file).
-- Recording container follows the extension: `.mkv` (matroska), `.mp4` (mp4 + faststart), otherwise FLV. RTMP always uses FLV.
+- Network failures retry with 1/2/4/8/15 s backoff and stop after 5 attempts; missing FFmpeg, no hardware encoder, and local recording failures are fatal.
+- Recording container follows the extension: `.mkv` (matroska), `.mp4` (mp4), otherwise FLV. RTMP always uses FLV. Tee-mode MP4 skips `faststart`.
 - Go Live reads destinations and stream keys from SQLite + the OS keychain; the URL is `rtmp_url + "/" + key`. A missing key is reported and that destination is skipped.
-- `--rtmp-test` proves the network mux path without a platform key: it starts an FFmpeg RTMP listener on loopback, publishes the composed program, and verifies the received FLV. On 2026-12-09 it received 60 H.264 frames + AAC 48 kHz stereo (153,972 bytes) with zero dropped frames.
+- `--rtmp-test` proves the network mux path without a platform key: one shared encode goes to an FFmpeg RTMP listener, an intentionally dead RTMP slave, and a local MKV. On 2026-12-09 the good RTMP received 60 H.264 frames + AAC 48 kHz stereo (131,577 bytes), the recording had 60 frames (130,183 bytes), and the dead slave was flagged from the tee log while the other two kept running.
 
 ## Encoder selection
 
@@ -79,6 +79,8 @@ audio_mix (48kHz stereo)
 - Stream key disimpan di OS keychain dengan key `destination/<profileId>/<destinationId>`; tidak pernah di config/TOML/log.
 - Tes koneksi: buka koneksi RTMP, kirim header, lalu tutup tanpa data (atau 1 frame hitam); jangan kirim ke platform saat tes? **Keputusan:** tes hanya DNS/TCP/TLS + `connect`, tidak publish; jika platform menolak key saat tes, tampilkan error.
 
+Implemented on 2026-12-09: 2-4 endpoints use one FFmpeg tee process (encode once, mux every slave). RTMP slaves set `onfail=ignore`, so one failure does not stop the others; a rejected slave is detected from the tee log and marked failed in the UI, but it is only re-added when Go Live restarts. The independent publisher with per-output reconnect remains for a single endpoint. Auth failures still look like generic network errors and retry up to 5 times when no recording is attached; explicit 401/403 classification is pending.
+
 ## Recording
 
 - Format: MKV default (aman crash), MP4 fragmented opsional.
@@ -88,7 +90,7 @@ audio_mix (48kHz stereo)
 - Rekaman bisa dimulai sebelum live dan berlanjut saat live; satu file per sesi.
 - Jika encoder gagal, rekaman ikut berhenti.
 
-Implemented on 2026-12-09: container follows `.mkv`/`.mp4`/`.flv`; the file name is `duocast-<unix>.{mkv,mp4}` in the configured folder; Windows free space is checked (<5 GB warns, <500 MB skips recording but keeps streaming); Stop or window close finalizes the file and writes a `sessions` row. Fragmented MP4 and a history screen are still pending.
+Implemented on 2026-12-09: container follows `.mkv`/`.mp4`/`.flv`; the file name is `duocast-<unix>.{mkv,mp4}` in the configured folder; Windows free space is checked (<5 GB warns, <500 MB skips recording but keeps streaming); Stop or window close finalizes the file and writes a `sessions` row. In shared tee mode the recording is one more slave, so MP4 is written without `faststart`. Fragmented MP4 and a history screen are still pending.
 
 ## Reconnect and error mapping
 

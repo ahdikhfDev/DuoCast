@@ -170,6 +170,10 @@ pub struct Cli {
     #[arg(long, value_name = "FLV", default_value = "./tmp/rtmp-test.flv")]
     pub rtmp_test_save: PathBuf,
 
+    /// Local recording written by the same encode during --rtmp-test.
+    #[arg(long, value_name = "MKV", default_value = "./tmp/rtmp-test-record.mkv")]
+    pub rtmp_test_record: PathBuf,
+
     /// Loopback RTMP port for --rtmp-test.
     #[arg(long, value_name = "PORT", default_value_t = 19350)]
     pub rtmp_test_port: u16,

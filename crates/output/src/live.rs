@@ -83,6 +83,8 @@ pub struct OutputStatus {
 #[derive(Debug, Clone, Default)]
 pub struct LiveStatus {
     pub running: bool,
+    /// One encoder process shared by every output (FFmpeg tee).
+    pub shared: bool,
     pub started_at: Option<Instant>,
     pub frames_submitted: u64,
     pub frames_dropped: u64,
@@ -264,6 +266,212 @@ fn is_fatal(error: &OutputError) -> bool {
     )
 }
 
+/// One FFmpeg process with the tee muxer. Used when more than one endpoint is
+/// active: the program is encoded once and the same packets are muxed to every
+/// destination.
+struct SharedSlot {
+    endpoints: Vec<LiveEndpoint>,
+    publisher: Option<Publisher>,
+    encoder: String,
+    frames: u64,
+    restarts: u32,
+    retry_at: Option<Instant>,
+    backoff: Duration,
+    last_error: Option<String>,
+    endpoint_errors: Vec<Option<String>>,
+    fatal: bool,
+}
+
+impl SharedSlot {
+    fn new(endpoints: Vec<LiveEndpoint>) -> Self {
+        Self {
+            endpoints,
+            publisher: None,
+            encoder: String::new(),
+            frames: 0,
+            restarts: 0,
+            retry_at: None,
+            backoff: RETRY_INITIAL,
+            last_error: None,
+            endpoint_errors: Vec::new(),
+            fatal: false,
+        }
+    }
+
+    fn try_start(&mut self, video: &VideoSettings, audio: &AudioSettings, now: Instant) {
+        if self.publisher.is_some() || self.fatal {
+            return;
+        }
+        self.retry_at = None;
+        let targets = self
+            .endpoints
+            .iter()
+            .map(|endpoint| endpoint.target.clone())
+            .collect();
+        match Publisher::start_tee(video.clone(), audio.clone(), targets) {
+            Ok(publisher) => {
+                self.encoder = publisher.encoder().to_owned();
+                self.publisher = Some(publisher);
+                self.last_error = None;
+                self.endpoint_errors = vec![None; self.endpoints.len()];
+                self.backoff = RETRY_INITIAL;
+                tracing::info!(
+                    outputs = self.endpoints.len(),
+                    encoder = %self.encoder,
+                    "shared live output connected"
+                );
+            }
+            Err(error) => self.fail(error, now),
+        }
+    }
+
+    fn fail(&mut self, error: OutputError, now: Instant) {
+        let message = error.to_string();
+        tracing::warn!(error = %message, "shared live output failed");
+        self.last_error = Some(message.clone());
+        self.publisher = None;
+        self.endpoint_errors = vec![None; self.endpoints.len()];
+        // Restarting a tee session truncates local recordings, so only retry
+        // when every endpoint is a network destination.
+        let retryable = self.endpoints.iter().all(|endpoint| endpoint.retry);
+        if is_fatal(&error) || !retryable {
+            self.fatal = true;
+            self.retry_at = None;
+            return;
+        }
+        self.restarts += 1;
+        if self.restarts >= MAX_RESTARTS {
+            self.fatal = true;
+            self.retry_at = None;
+            self.last_error = Some(format!(
+                "{message} (berhenti setelah {MAX_RESTARTS} percobaan)"
+            ));
+            return;
+        }
+        self.retry_at = Some(now + self.backoff);
+        self.backoff = (self.backoff * 2).min(RETRY_MAX);
+    }
+
+    fn ensure_retry(&mut self, video: &VideoSettings, audio: &AudioSettings, now: Instant) {
+        if self.publisher.is_none()
+            && !self.fatal
+            && self.retry_at.is_some_and(|deadline| now >= deadline)
+        {
+            self.try_start(video, audio, now);
+        }
+    }
+
+    fn publish(&mut self, rgba: &[u8], audio: &[f32], now: Instant) {
+        let Some(publisher) = self.publisher.as_mut() else {
+            return;
+        };
+        let result = publisher
+            .push_frame(rgba)
+            .and_then(|()| publisher.push_audio(audio))
+            .and_then(|()| publisher.poll());
+        let logs = if result.is_ok() && (self.frames + 1).is_multiple_of(30) {
+            Some(publisher.logs_tail())
+        } else {
+            None
+        };
+        match result {
+            Ok(()) => {
+                self.frames += 1;
+                if let Some(logs) = logs {
+                    if logs.contains("All tee outputs failed") {
+                        self.fail(OutputError::Ffmpeg("semua output tee gagal".into()), now);
+                        return;
+                    }
+                    for (index, endpoint) in self.endpoints.iter().enumerate() {
+                        if self.endpoint_errors[index].is_some() {
+                            continue;
+                        }
+                        let OutputTarget::Rtmp(url) = &endpoint.target else {
+                            continue;
+                        };
+                        if logs
+                            .lines()
+                            .any(|line| line.contains("error opening") && line.contains(url))
+                        {
+                            self.endpoint_errors[index] =
+                                Some(format!("tee slave gagal; restart Go Live ({url})"));
+                        }
+                    }
+                }
+            }
+            Err(error) => self.fail(error, now),
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(publisher) = self.publisher.take()
+            && let Err(error) = publisher.finish()
+        {
+            self.last_error = Some(error.to_string());
+        }
+    }
+
+    fn statuses(&self) -> Vec<OutputStatus> {
+        self.endpoints
+            .iter()
+            .enumerate()
+            .map(|(index, endpoint)| {
+                let endpoint_error = self.endpoint_errors.get(index).cloned().flatten();
+                OutputStatus {
+                    label: endpoint.label.clone(),
+                    kind: endpoint.kind,
+                    encoder: self.encoder.clone(),
+                    live: self.publisher.is_some() && endpoint_error.is_none(),
+                    fatal: self.fatal,
+                    restarts: self.restarts,
+                    frames: self.frames,
+                    last_error: endpoint_error.or_else(|| self.last_error.clone()),
+                }
+            })
+            .collect()
+    }
+}
+
+fn shared_worker_loop(
+    receiver: Receiver<LiveCommand>,
+    endpoints: Vec<LiveEndpoint>,
+    video: VideoSettings,
+    audio: AudioSettings,
+    status: Arc<Mutex<LiveStatus>>,
+) {
+    let mut slot = SharedSlot::new(endpoints);
+    slot.try_start(&video, &audio, Instant::now());
+    publish_shared(&status, &slot);
+
+    loop {
+        match receiver.recv_timeout(WORKER_TICK) {
+            Ok(LiveCommand::Frame { rgba, audio: pcm }) => {
+                let now = Instant::now();
+                slot.ensure_retry(&video, &audio, now);
+                slot.publish(&rgba, &pcm, now);
+                publish_shared(&status, &slot);
+            }
+            Ok(LiveCommand::Stop) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let now = Instant::now();
+                slot.ensure_retry(&video, &audio, now);
+                publish_shared(&status, &slot);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    slot.finish();
+    let mut guard = lock_status(&status);
+    guard.running = false;
+    guard.outputs = slot.statuses();
+}
+
+fn publish_shared(status: &Arc<Mutex<LiveStatus>>, slot: &SharedSlot) {
+    let mut guard = lock_status(status);
+    guard.outputs = slot.statuses();
+}
+
 /// A running fan-out session. The worker owns every FFmpeg child; dropping the
 /// session stops them and finalizes local recordings.
 pub struct LiveSession {
@@ -284,8 +492,10 @@ impl LiveSession {
         if endpoints.len() > MAX_LIVE_OUTPUTS {
             return Err(LiveError::TooManyOutputs(endpoints.len()));
         }
+        let shared = endpoints.len() > 1;
         let status = Arc::new(Mutex::new(LiveStatus {
             running: true,
+            shared,
             started_at: Some(Instant::now()),
             outputs: endpoints
                 .iter()
@@ -306,7 +516,13 @@ impl LiveSession {
         let (sender, receiver) = sync_channel(QUEUE_DEPTH);
         let worker = std::thread::Builder::new()
             .name("duocast-live-output".to_owned())
-            .spawn(move || worker_loop(receiver, endpoints, video, audio, worker_status))?;
+            .spawn(move || {
+                if shared {
+                    shared_worker_loop(receiver, endpoints, video, audio, worker_status);
+                } else {
+                    worker_loop(receiver, endpoints, video, audio, worker_status);
+                }
+            })?;
         Ok(Self {
             sender,
             worker: Some(worker),

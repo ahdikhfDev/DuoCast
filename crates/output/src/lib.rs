@@ -134,6 +134,11 @@ pub enum OutputTarget {
     Rtmp(String),
 }
 
+enum OutputSpec {
+    Single(OutputTarget),
+    Tee(Vec<OutputTarget>),
+}
+
 /// A running FFmpeg publisher. Push RGBA frames, then call [`finish`].
 pub struct Publisher {
     child: Child,
@@ -147,7 +152,7 @@ pub struct Publisher {
 
 impl Publisher {
     pub fn start(settings: VideoSettings, target: OutputTarget) -> Result<Self, OutputError> {
-        Self::start_inner(settings, None, target)
+        Self::start_inner(settings, None, OutputSpec::Single(target))
     }
 
     /// Start with a 48 kHz stereo f32 audio input muxed as AAC.
@@ -156,27 +161,57 @@ impl Publisher {
         audio: AudioSettings,
         target: OutputTarget,
     ) -> Result<Self, OutputError> {
-        Self::start_inner(settings, Some(audio), target)
+        Self::start_inner(settings, Some(audio), OutputSpec::Single(target))
+    }
+
+    /// Encode once and mux the same packets to two to four targets with FFmpeg's
+    /// tee muxer. RTMP slaves use `onfail=ignore` so one bad destination does not
+    /// stop the others; all targets share the process lifetime and restart
+    /// together.
+    pub fn start_tee(
+        settings: VideoSettings,
+        audio: AudioSettings,
+        targets: Vec<OutputTarget>,
+    ) -> Result<Self, OutputError> {
+        if !(2..=4).contains(&targets.len()) {
+            return Err(OutputError::Frame(format!(
+                "tee butuh 2-4 target, dapat {}",
+                targets.len()
+            )));
+        }
+        Self::start_inner(settings, Some(audio), OutputSpec::Tee(targets))
     }
 
     fn start_inner(
         settings: VideoSettings,
         audio_settings: Option<AudioSettings>,
-        target: OutputTarget,
+        output: OutputSpec,
     ) -> Result<Self, OutputError> {
         let ffmpeg = ffmpeg_path();
         let encoders = list_encoders(&ffmpeg)?;
         let encoder = choose_encoder(&encoders).ok_or(OutputError::NoHardwareEncoder)?;
-        let target_arg = match &target {
-            OutputTarget::File(path) => {
+        let (target_arg, muxer, muxer_flags) = match &output {
+            OutputSpec::Single(OutputTarget::File(path)) => {
                 if let Some(parent) = path.parent()
                     && !parent.as_os_str().is_empty()
                 {
                     std::fs::create_dir_all(parent)?;
                 }
-                path.to_string_lossy().into_owned()
+                let (muxer, flags) = muxer_for_path(path);
+                (path.to_string_lossy().into_owned(), muxer, flags)
             }
-            OutputTarget::Rtmp(url) => url.clone(),
+            OutputSpec::Single(OutputTarget::Rtmp(url)) => (url.clone(), "flv", &[][..]),
+            OutputSpec::Tee(targets) => {
+                for target in targets {
+                    if let OutputTarget::File(path) = target
+                        && let Some(parent) = path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                (build_tee_spec(targets)?, "tee", &[][..])
+            }
         };
         let (audio_port, audio_rx) = if audio_settings.is_some() {
             let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -197,10 +232,6 @@ impl Publisher {
         let fps = settings.fps.to_string();
         let bitrate = format!("{}k", settings.bitrate_kbps);
         let gop = (settings.fps * 2).to_string();
-        let (muxer, muxer_flags) = match &target {
-            OutputTarget::File(path) => muxer_for_path(path),
-            OutputTarget::Rtmp(_) => ("flv", &[][..]),
-        };
         let mut args: Vec<String> = vec![
             "-hide_banner".into(),
             "-loglevel".into(),
@@ -426,6 +457,40 @@ fn muxer_for_path(path: &Path) -> (&'static str, &'static [&'static str]) {
     }
 }
 
+/// Build the FFmpeg tee slave list. `onfail=ignore` keeps the healthy RTMP
+/// destinations alive when one ingest rejects the connection. Per-slave
+/// `movflags` are skipped; tee finalizes MP4 without faststart.
+fn build_tee_spec(targets: &[OutputTarget]) -> Result<String, OutputError> {
+    if targets.len() < 2 {
+        return Err(OutputError::Frame("tee butuh minimal dua target".into()));
+    }
+    let mut slaves = Vec::with_capacity(targets.len());
+    for target in targets {
+        match target {
+            OutputTarget::File(path) => {
+                slaves.push(format!(
+                    "[f={}]{}",
+                    muxer_for_path(path).0,
+                    escape_tee_url(path)
+                ));
+            }
+            OutputTarget::Rtmp(url) => {
+                slaves.push(format!("[f=flv:onfail=ignore]{url}"));
+            }
+        }
+    }
+    Ok(slaves.join("|"))
+}
+
+/// The tee parser treats `:` inside a slave URL as an option separator, so a
+/// Windows drive letter must be escaped (`C\:/path`). Backslashes are turned
+/// into forward slashes for the URL form.
+fn escape_tee_url(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .replace(':', "\\:")
+}
+
 fn list_encoders(ffmpeg: &Path) -> Result<String, OutputError> {
     let output = Command::new(ffmpeg)
         .args(["-hide_banner", "-encoders"])
@@ -475,5 +540,20 @@ mod tests {
             ("mp4", &["-movflags", "+faststart"][..])
         );
         assert_eq!(muxer_for_path(Path::new("out.unknown")).0, "flv");
+    }
+
+    #[test]
+    fn tee_spec_keeps_rtmp_and_escapes_windows_paths() {
+        let spec = build_tee_spec(&[
+            OutputTarget::Rtmp("rtmp://host/app/key".into()),
+            OutputTarget::File(PathBuf::from(r"C:\Users\me\rec.mkv")),
+            OutputTarget::File(PathBuf::from("./tmp/out.flv")),
+        ])
+        .unwrap();
+        assert_eq!(
+            spec,
+            "[f=flv:onfail=ignore]rtmp://host/app/key|[f=matroska]C\\:/Users/me/rec.mkv|[f=flv]./tmp/out.flv"
+        );
+        assert!(build_tee_spec(&[OutputTarget::File("one.flv".into())]).is_err());
     }
 }
