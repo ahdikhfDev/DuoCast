@@ -19,12 +19,12 @@
 - **Agent share shell** — source preview, monitor selector, system/mic audio toggles, capture consent state, pairing code entry, relay address and a red capture indicator.
 - **Pairing-ready protocol** — control messages v1 (MessagePack + `u32` framing), X25519 → HKDF → ChaCha20-Poly1305, six-character SAS, media headers for H.264/Opus, AEAD framing and a 1024-packet replay window.
 - **QUIC transport core** — `quinn` + TLS 1.3 with ALPN `duocast/1`, room/pair-code gate, Host approval callback, encrypted control channel and one encrypted uni stream per video frame. `--transport-test` pairs Host and Agent over real UDP loopback and verifies SAS, control and a 4 KiB frame.
-- **Live Host ↔ Agent link** — the Agent can browse mDNS (`_duocast._udp.local`) or enter `IP:port` + 6-digit code, the Host approves the SAS, and the Agent sends 960×540 H.264 frames at 15 fps (OpenH264, 4 Mbps screen-content profile). The Host can request a fresh IDR on session start or decoder error, pings once a second for RTT, and the Agent reports its send bitrate/fps; the Host panel shows latency, bitrate and fps. After the first approval the Host issues a resume token, so an Agent reconnect skips the approval dialog until the Host restarts. The Agent also pins the Host TLS certificate on first use and stores the SHA-256 fingerprint in SQLite, so a restarted Agent still verifies the Host; a changed certificate on reconnect triggers a warning and a fresh approval. The Host decodes frames into the compositor's laptop source; `AGENT LIVE` and `LAPTOP · LIVE` reflect the remote session. If the Host restarts, the Agent retries with 1/2/4/8 s backoff and reconnects. See [agent-discovery.png](docs/screenshots/agent-discovery.png). See [host-linked.png](docs/screenshots/host-linked.png) and [agent-linked.png](docs/screenshots/agent-linked.png).
+- **Live Host ↔ Agent link** — the Agent can browse mDNS (`_duocast._udp.local`) or enter `IP:port` + 6-digit code, the Host approves the SAS, and the Agent sends 960×540 H.264 frames at 15 fps (OpenH264, 4 Mbps screen-content profile). The Host can request a fresh IDR on session start or decoder error, pings once a second for RTT, and the Agent reports its send bitrate/fps; the Host panel shows latency, bitrate and fps. An RTT/fps controller adjusts the Agent bitrate between 800 and 4000 kbps and the Agent reconfigures OpenH264 with a fresh IDR. After the first approval the Host issues a resume token, so an Agent reconnect skips the approval dialog until the Host restarts. The Agent also pins the Host TLS certificate on first use and stores the SHA-256 fingerprint in SQLite, so a restarted Agent still verifies the Host; a changed certificate on reconnect triggers a warning and a fresh approval. The Host decodes frames into the compositor's laptop source; `AGENT LIVE` and `LAPTOP · LIVE` reflect the remote session. If the Host restarts, the Agent retries with 1/2/4/8 s backoff and reconnects. See [agent-discovery.png](docs/screenshots/agent-discovery.png). See [host-linked.png](docs/screenshots/host-linked.png) and [agent-linked.png](docs/screenshots/agent-linked.png).
 - **Local-first storage** — SQLite schema + migrations, profiles/scenes/destinations, session history and settings. Stream keys go to the OS keychain only, never SQLite/TOML/logs.
 - **Deterministic test source** — SMPTE-style bars, moving box, A/V sync flash, timecode and a 1 kHz beep every second, all generated in code.
 - **Operational hygiene** — config repair with backup, atomic saves, single-instance lock, rolling JSON logs, redacted diagnostics, `--no-ui` headless checks and a development screenshot flag.
 - **Pairing hygiene** — 10-minute room code, countdown + “Kode baru” in the Host panel, and a 10-minute block after five wrong codes from the same IP.
-- **Quality gates** - 128 unit/property/GPU/QUIC/link/reconnect/security tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
+- **Quality gates** - 130 unit/property/GPU/QUIC/link/reconnect/security tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
 
 ![Role picker](docs/screenshots/role-select.png)
 
@@ -34,7 +34,7 @@ These are intentional Phase 3+ items, not hidden stubs:
 
 - macOS ScreenCaptureKit and Linux PipeWire/X11 capture.
 - Shared-texture import on DX12/non-Vulkan backends; those machines currently use the 960×540 CPU fallback.
-- Adaptive bitrate control and the relay server.
+- Relay server and two-machine LAN validation.
 - Hardware H.264 encode (NVENC/QSV/Media Foundation); the live link currently uses software OpenH264.
 - Opus audio transport, jitter buffer and A/V clock sync.
 - RTMP muxing, fan-out, recording and connection tests.
@@ -42,7 +42,7 @@ These are intentional Phase 3+ items, not hidden stubs:
 
 Compositing is GPU-only and Windows capture imports native 1920×1080 shared textures on Vulkan. In an 8-second Tk animation benchmark the app used 14.6–15.6% of one core with shared textures versus 29.3–29.7% with the CPU fallback; both captured at 45.8–48.2 fps because WGC/source updates were the bottleneck. 60 fps is not yet claimed and a real game/video benchmark is still part of the next phase.
 
-The **Go Live** and **Sambung ke Host** buttons explain which phase owns the missing behavior. No media is sent anywhere in this build.
+The **Go Live** and **Sambung ke Host** buttons explain which phase owns the missing behavior. No media leaves the LAN in this build.
 
 ## Run
 

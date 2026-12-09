@@ -174,11 +174,13 @@ pub struct DuoCastApp {
     pub host_trusted_peer: bool,
     pub host_rtt_ms: Option<u32>,
     pub host_peer_stats: Option<(u32, f32)>,
+    pub host_target_kbps: Option<u32>,
     pub remote_frame_size: Option<(u32, u32)>,
     pub remote_sequence: u64,
     pub link_status: String,
     pub agent_link_sas: Option<String>,
     pub agent_rtt_ms: Option<u32>,
+    pub agent_bitrate_kbps: Option<u32>,
     pub agent_fingerprint: Option<String>,
     pub agent_tls_pinned: bool,
     pub last_agent_submit: Instant,
@@ -269,11 +271,13 @@ impl DuoCastApp {
             host_trusted_peer: false,
             host_rtt_ms: None,
             host_peer_stats: None,
+            host_target_kbps: None,
             remote_frame_size: None,
             remote_sequence: 0,
             link_status: "Belum tersambung".to_owned(),
             agent_link_sas: None,
             agent_rtt_ms: None,
+            agent_bitrate_kbps: None,
             agent_fingerprint: None,
             agent_tls_pinned: false,
             last_agent_submit: Instant::now(),
@@ -526,6 +530,7 @@ impl DuoCastApp {
                 self.host_trusted_peer = false;
                 self.host_rtt_ms = None;
                 self.host_peer_stats = None;
+                self.host_target_kbps = None;
                 self.link_status = "Menunggu Agent…".to_owned();
                 self.toast(
                     "Pairing Host aktif. Bagikan kode ke laptop.",
@@ -545,6 +550,7 @@ impl DuoCastApp {
         self.host_trusted_peer = false;
         self.host_rtt_ms = None;
         self.host_peer_stats = None;
+        self.host_target_kbps = None;
         self.remote_frame_size = None;
         self.link_status = "Pairing dihentikan".to_owned();
         if let Some(compositor) = self.compositor.as_mut() {
@@ -629,6 +635,7 @@ impl DuoCastApp {
                 self.agent_link = Some(link);
                 self.agent_link_sas = None;
                 self.agent_rtt_ms = None;
+                self.agent_bitrate_kbps = None;
                 self.agent_fingerprint = None;
                 self.agent_tls_pinned = false;
                 self.link_status = format!("Menyambung ke {addr}…");
@@ -650,6 +657,7 @@ impl DuoCastApp {
         self.agent_link = None;
         self.agent_link_sas = None;
         self.agent_rtt_ms = None;
+        self.agent_bitrate_kbps = None;
         self.agent_fingerprint = None;
         self.agent_tls_pinned = false;
         self.link_status = "Terputus".to_owned();
@@ -766,11 +774,15 @@ impl DuoCastApp {
                 HostEvent::PeerStats { bitrate_kbps, fps } => {
                     self.host_peer_stats = Some((bitrate_kbps, fps));
                 }
+                HostEvent::TargetBitrate { bitrate_kbps } => {
+                    self.host_target_kbps = Some(bitrate_kbps);
+                }
                 HostEvent::Disconnected { reason } => {
                     self.link_status = format!("Agent terputus: {reason}");
                     self.remote_frame_size = None;
                     self.host_rtt_ms = None;
                     self.host_peer_stats = None;
+                    self.host_target_kbps = None;
                     if let Some(compositor) = self.compositor.as_mut() {
                         compositor.reset_agent();
                     }
@@ -847,11 +859,15 @@ impl DuoCastApp {
                 AgentEvent::CertificateChanged => {
                     self.agent_fingerprint = None;
                     self.agent_tls_pinned = false;
+                    self.agent_bitrate_kbps = None;
                     self.link_status = "Sertifikat Host berubah; minta approval baru.".to_owned();
                     self.toast(
                         "Sertifikat Host berubah. Setujui pairing baru setelah verifikasi SAS.",
                         ToastKind::Warning,
                     );
+                }
+                AgentEvent::BitrateChanged { bitrate_kbps } => {
+                    self.agent_bitrate_kbps = Some(bitrate_kbps);
                 }
                 AgentEvent::Latency { rtt_ms } => {
                     self.agent_rtt_ms = Some(rtt_ms);
@@ -859,12 +875,14 @@ impl DuoCastApp {
                 AgentEvent::Reconnecting { attempt, delay_ms } => {
                     self.agent_link_sas = None;
                     self.agent_rtt_ms = None;
+                    self.agent_bitrate_kbps = None;
                     self.link_status =
                         format!("Menyambung ulang (percobaan {attempt}, {delay_ms} ms)…");
                 }
                 AgentEvent::Disconnected { reason } => {
                     self.agent_link_sas = None;
                     self.agent_rtt_ms = None;
+                    self.agent_bitrate_kbps = None;
                     self.link_status = format!("Host terputus: {reason} — mencoba lagi…");
                     self.toast(
                         "Koneksi ke Host terputus; mencoba lagi.",
@@ -882,6 +900,7 @@ impl DuoCastApp {
             self.agent_link = None;
             self.agent_link_sas = None;
             self.agent_rtt_ms = None;
+            self.agent_bitrate_kbps = None;
             self.agent_fingerprint = None;
             self.agent_tls_pinned = false;
         }

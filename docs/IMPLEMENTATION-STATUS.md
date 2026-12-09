@@ -166,8 +166,8 @@ duocast-core       56 passed
 duocast-protocol   30 passed
 duocast-storage    11 passed
 duocast-transport  10 passed (QUIC, expiry, rate limit, resume token, certificate pin)
-duocast-session     5 passed (H.264 link, keyframe, RTT/stats, resume, pin fallback, Host-restart reconnect)
-total             128 passed, 0 failed
+duocast-session     7 passed (H.264 link, keyframe, RTT/stats, adaptive bitrate, resume, pin fallback, Host-restart reconnect)
+total             130 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -206,7 +206,7 @@ total             128 passed, 0 failed
 | mDNS discovery | **Done** | Host advertises `_duocast._udp.local.` with room/proto/host; Agent browses, prefers an address on its own subnet, and fills IP + room in the UI. Pair code is not advertised. |
 | Discovery test | **Done** | `--discover-test` found `THIRTY` at `192.168.1.200:47800`, room `D6P27N4A508D`, proto 1 |
 | Keyframe request | **Done** | Host sends `request_keyframe` on session start and decode error; Agent receives it on a background control task, forces an OpenH264 IDR, and the UI shows `IDR` on the next frame |
-| RTT + peer stats | **Done** | Host pings once a second and derives RTT from the encrypted `Pong`; the Agent reports send bitrate/fps once a second; the Host UI shows `RTT x ms · y.y Mbps · z.z fps`, the Agent shows RTT. Adaptive bitrate control is still not done |
+| RTT + peer stats | **Done** | Host pings once a second and derives RTT from the encrypted `Pong`; the Agent reports send bitrate/fps once a second; the Host UI shows `RTT x ms · y.y Mbps · z.z fps`, the Agent shows RTT and its encoder target |
 | Hardware H.264 (NVENC/QSV/MF) | Not done | OpenH264 software currently; local FFmpeg has `h264_mf`, `h264_nvenc`, `h264_qsv`, but no FFmpeg is linked and the GPL x264 path is avoided |
 | Relay forwarding | Not done | Phase 7 skeleton only |
 
@@ -277,7 +277,8 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | Shared-texture import on DX12/non-Vulkan | Only the Vulkan D3D11 import is implemented; other backends use the 960×540 CPU path | Phase 3 follow-up |
 | Adapter LUID matching | `PowerPreference::LowPower` is a heuristic; mismatched wgpu/WGC adapters fall back to CPU | Phase 3 follow-up |
 | Window capture / DXGI fallback | Monitor WGC only, unchanged from Phase 2 | Phase 2/4 follow-up |
-| RTT/stats/bitrate loop | mDNS, manual IP, reconnect, keyframes, RTT/peer stats and trusted resume work; adaptive bitrate does not | Phase 4 |
+| RTT/stats/bitrate loop | mDNS, manual IP, reconnect, keyframes, RTT/peer stats, trusted resume and adaptive bitrate work | Phase 4 |
+| Adaptive bitrate | **Done (simple)** | Host controller drops 20% on RTT > 120 ms, fps < 12 or actual > 115% of target (2 s cooldown), and raises 10% after 5 stable samples and 5 s; range 800–4000 kbps. Agent recreates the OpenH264 encoder and forces an IDR. Tests: `adaptive_bitrate_drops_then_recovers`, `host_forces_agent_bitrate` |
 | Hardware H.264 + adaptive bitrate | Software OpenH264 works; NVENC/QSV/MF and bitrate adaptation are not wired | Phase 4 / 6 |
 | Relay forwarding across NAT | Skeleton only | Phase 7 |
 | Opus transport, jitter buffer, clock sync, mixer DSP | Capture levels only; no encoded media or mix | Phase 5 |
@@ -305,11 +306,12 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 14. **Agent preview is CPU-bound** — the Agent captures 960×540 RGBA and converts to YUV/H.264 at 15 fps. The shared GPU texture is not yet fed into a hardware encoder. Expect higher CPU on the Agent than the Host until GPU encode lands. OpenH264 source builds may also need nasm/cmake on the macOS/Linux CI runners.
 15. **Discovery depends on multicast** — mDNS needs UDP 5353 multicast; public Wi-Fi/VLANs may block it. Manual `IP + code` remains the fallback. The Host binds `0.0.0.0:47800` and Windows Firewall must allow both mDNS and the QUIC port.
 16. **Trusted resume is process-scoped** — a matching token skips the approval dialog and the expired code window, but only while the same Host process runs. A Host restart clears the token and the Agent falls back to the 6-digit code + approval. The token lives only in Agent memory, so an Agent restart also requires approval. Rate-limit blocks are per Host process and reset on restart.
+17. **Adaptive bitrate is heuristic** — it reacts to RTT, fps and the Agent's reported send bitrate, not measured packet loss or an explicit bandwidth probe, and it recreates the OpenH264 encoder on each change. Validate the policy on a real two-machine LAN before trusting the numbers.
 
 ## Next phase — finish Phase 4
 
 1. Move H.264 to a hardware encoder (Media Foundation / NVENC / QSV first; keep the GPL `libx264` path out of the shipped build) and feed the existing uni-stream framing.
-2. Feed RTT/bitrate into an adaptive bitrate loop.
+2. Record a real two-machine LAN run (latency p95, loss, and bitrate behavior) before calling the Phase 4 DoD met.
 3. Feed the Agent's GPU shared texture or a hardware encoder surface directly so preview/encode do not drop back to CPU.
 4. Add monitor hotplug/source-lost recovery while the output stays alive.
 5. Keep the test-pattern and WASAPI paths for deterministic CI.

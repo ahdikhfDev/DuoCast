@@ -6,7 +6,7 @@
 //! in-process with OpenH264; the QUIC frame envelope is unchanged.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -33,6 +33,65 @@ use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
 pub const DEFAULT_BIND: &str = "0.0.0.0:47800";
 pub const TARGET_FPS: u32 = 15;
 pub const VIDEO_BITRATE_BPS: u32 = 4_000_000;
+pub const MIN_VIDEO_KBPS: u32 = 800;
+pub const MAX_VIDEO_KBPS: u32 = VIDEO_BITRATE_BPS / 1_000;
+
+/// Small RTT/fps-driven bitrate controller for the Agent preview. It is
+/// intentionally conservative: drop fast, recover slowly, and never below
+/// [`MIN_VIDEO_KBPS`] or above [`MAX_VIDEO_KBPS`].
+#[derive(Debug, Clone)]
+struct AdaptiveBitrate {
+    target_kbps: u32,
+    stable_samples: u8,
+    last_change: Instant,
+}
+
+impl AdaptiveBitrate {
+    fn new(now: Instant) -> Self {
+        Self {
+            target_kbps: MAX_VIDEO_KBPS,
+            stable_samples: 0,
+            last_change: now,
+        }
+    }
+
+    fn set_target(&mut self, kbps: u32, now: Instant) {
+        self.target_kbps = kbps.clamp(MIN_VIDEO_KBPS, MAX_VIDEO_KBPS);
+        self.stable_samples = 0;
+        self.last_change = now;
+    }
+
+    fn observe(&mut self, now: Instant, rtt_ms: u32, fps: f32, actual_kbps: u32) -> Option<u32> {
+        let overloaded = actual_kbps > 0 && actual_kbps > self.target_kbps * 115 / 100;
+        let congested = rtt_ms > 120 || (fps > 0.0 && fps < 12.0) || overloaded;
+        if congested {
+            self.stable_samples = 0;
+            if self.target_kbps > MIN_VIDEO_KBPS
+                && now.duration_since(self.last_change) >= Duration::from_secs(2)
+            {
+                self.target_kbps = (self.target_kbps * 80 / 100).max(MIN_VIDEO_KBPS);
+                self.last_change = now;
+                return Some(self.target_kbps);
+            }
+            return None;
+        }
+        if rtt_ms < 60 && fps >= 14.0 {
+            self.stable_samples = self.stable_samples.saturating_add(1);
+            if self.stable_samples >= 5
+                && self.target_kbps < MAX_VIDEO_KBPS
+                && now.duration_since(self.last_change) >= Duration::from_secs(5)
+            {
+                self.target_kbps = (self.target_kbps * 110 / 100).min(MAX_VIDEO_KBPS);
+                self.last_change = now;
+                self.stable_samples = 0;
+                return Some(self.target_kbps);
+            }
+        } else {
+            self.stable_samples = 0;
+        }
+        None
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -85,6 +144,9 @@ pub enum HostEvent {
         bitrate_kbps: u32,
         fps: f32,
     },
+    TargetBitrate {
+        bitrate_kbps: u32,
+    },
     Disconnected {
         reason: String,
     },
@@ -112,6 +174,9 @@ pub enum AgentEvent {
         reason: String,
     },
     CertificateChanged,
+    BitrateChanged {
+        bitrate_kbps: u32,
+    },
     Latency {
         rtt_ms: u32,
     },
@@ -176,6 +241,7 @@ pub struct HostLink {
     stop: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
     kick_peer: Arc<AtomicBool>,
+    force_bitrate: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -201,6 +267,7 @@ impl HostLink {
         let stop = Arc::new(AtomicBool::new(false));
         let keyframe_request = Arc::new(AtomicBool::new(false));
         let kick_peer = Arc::new(AtomicBool::new(false));
+        let force_bitrate = Arc::new(AtomicU32::new(0));
         let approver = Arc::new(UiApprover {
             events: event_tx.clone(),
             commands: Mutex::new(command_rx),
@@ -211,6 +278,7 @@ impl HostLink {
         let stop_for_thread = Arc::clone(&stop);
         let keyframe_for_thread = Arc::clone(&keyframe_request);
         let kick_for_thread = Arc::clone(&kick_peer);
+        let bitrate_for_thread = Arc::clone(&force_bitrate);
         let thread = std::thread::Builder::new()
             .name("duocast-host-link".into())
             .spawn(move || {
@@ -233,6 +301,7 @@ impl HostLink {
                     stop_for_thread,
                     keyframe_for_thread,
                     kick_for_thread,
+                    bitrate_for_thread,
                 ));
             })
             .map_err(|error| SessionError::Thread(error.to_string()))?;
@@ -246,12 +315,18 @@ impl HostLink {
             stop,
             keyframe_request,
             kick_peer,
+            force_bitrate,
             thread: Some(thread),
         })
     }
 
     pub fn request_keyframe(&self) {
         self.keyframe_request.store(true, Ordering::Release);
+    }
+
+    /// Force the Agent to a specific bitrate (kbps). `0` disables forcing.
+    pub fn force_bitrate(&self, bitrate_kbps: u32) {
+        self.force_bitrate.store(bitrate_kbps, Ordering::Release);
     }
 
     /// Drop the current Agent connection while the Host keeps listening. The
@@ -300,6 +375,7 @@ async fn host_loop(
     stop: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
     kick_peer: Arc<AtomicBool>,
+    force_bitrate: Arc<AtomicU32>,
 ) {
     let advertise_room = room.clone();
     let server = match HostServer::bind(bind, room, approver) {
@@ -361,9 +437,12 @@ async fn host_loop(
             let events = events.clone();
             let stop = Arc::clone(&stop);
             let keyframe_request = Arc::clone(&keyframe_request);
+            let force_bitrate = Arc::clone(&force_bitrate);
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut adaptive = AdaptiveBitrate::new(Instant::now());
+                let mut last_rtt_ms = 0u32;
                 // (sent-at micros, wall clock) for the outstanding ping.
                 let mut pending_ping: Option<(u64, Instant)> = None;
                 loop {
@@ -381,6 +460,24 @@ async fn host_loop(
                                     .is_err()
                             {
                                 break;
+                            }
+                            let forced = force_bitrate.swap(0, Ordering::AcqRel);
+                            if forced > 0 {
+                                let target = forced.clamp(MIN_VIDEO_KBPS, MAX_VIDEO_KBPS);
+                                adaptive.set_target(target, Instant::now());
+                                if control_sender
+                                    .send(&ControlMessage::SetVideoBitrate {
+                                        bitrate_kbps: target,
+                                        reason: "host".into(),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                let _ = events.send(HostEvent::TargetBitrate {
+                                    bitrate_kbps: target,
+                                });
                             }
                             let stale = pending_ping
                                 .is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(5));
@@ -404,6 +501,7 @@ async fn host_loop(
                                         .saturating_sub(t2.saturating_sub(t1));
                                     let rtt_ms =
                                         u32::try_from(rtt_us / 1_000).unwrap_or(u32::MAX);
+                                    last_rtt_ms = rtt_ms;
                                     let _ = events.send(HostEvent::Latency { rtt_ms });
                                     let _ = control_sender
                                         .send(&ControlMessage::Stats {
@@ -434,6 +532,26 @@ async fn host_loop(
                                     fps,
                                     ..
                                 }) => {
+                                    if let Some(target) = adaptive.observe(
+                                        Instant::now(),
+                                        last_rtt_ms,
+                                        fps,
+                                        send_bitrate_kbps,
+                                    ) {
+                                        if control_sender
+                                            .send(&ControlMessage::SetVideoBitrate {
+                                                bitrate_kbps: target,
+                                                reason: "adaptive".into(),
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        let _ = events.send(HostEvent::TargetBitrate {
+                                            bitrate_kbps: target,
+                                        });
+                                    }
                                     let _ = events.send(HostEvent::PeerStats {
                                         bitrate_kbps: send_bitrate_kbps,
                                         fps,
@@ -704,9 +822,11 @@ async fn agent_loop(
                     return;
                 }
                 let keyframe = Arc::new(AtomicBool::new(false));
+                let video_bitrate = Arc::new(AtomicU32::new(MAX_VIDEO_KBPS));
                 let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
                 if let Some(mut control) = session.take_control_receiver() {
                     let keyframe = Arc::clone(&keyframe);
+                    let video_bitrate = Arc::clone(&video_bitrate);
                     let events = events.clone();
                     tokio::spawn(async move {
                         while let Ok(message) = control.recv().await {
@@ -719,6 +839,12 @@ async fn agent_loop(
                                 }
                                 ControlMessage::Stats { rtt_ms, .. } if *rtt_ms > 0 => {
                                     let _ = events.send(AgentEvent::Latency { rtt_ms: *rtt_ms });
+                                }
+                                ControlMessage::SetVideoBitrate { bitrate_kbps, .. } => {
+                                    video_bitrate.store(
+                                        (*bitrate_kbps).clamp(MIN_VIDEO_KBPS, MAX_VIDEO_KBPS),
+                                        Ordering::Release,
+                                    );
                                 }
                                 _ => {}
                             }
@@ -734,6 +860,7 @@ async fn agent_loop(
                     &input,
                     &stop,
                     &keyframe,
+                    &video_bitrate,
                     &mut control_rx,
                 )
                 .await;
@@ -786,18 +913,20 @@ async fn run_agent_session(
     input: &Arc<Mutex<Option<InputFrame>>>,
     stop: &Arc<AtomicBool>,
     keyframe: &Arc<AtomicBool>,
+    video_bitrate: &Arc<AtomicU32>,
     control_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ControlMessage>,
 ) -> Result<(), TransportError> {
     let started = Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_millis(1_000 / u64::from(TARGET_FPS)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut encoder = match new_h264_encoder() {
+    let mut encoder = match new_h264_encoder(MAX_VIDEO_KBPS * 1_000) {
         Ok(encoder) => encoder,
         Err(error) => {
             let _ = events.send(AgentEvent::Error(error.to_string()));
             return Ok(());
         }
     };
+    let mut applied_bitrate_kbps = MAX_VIDEO_KBPS;
     let closed = session.closed();
     tokio::pin!(closed);
     let mut stats_window = Instant::now();
@@ -826,6 +955,24 @@ async fn run_agent_session(
         }
         if stop.load(Ordering::Acquire) {
             return Ok(());
+        }
+        let target_kbps = video_bitrate
+            .load(Ordering::Acquire)
+            .clamp(MIN_VIDEO_KBPS, MAX_VIDEO_KBPS);
+        if target_kbps != applied_bitrate_kbps {
+            match new_h264_encoder(target_kbps * 1_000) {
+                Ok(mut replacement) => {
+                    replacement.force_intra_frame();
+                    encoder = replacement;
+                    let _ = events.send(AgentEvent::BitrateChanged {
+                        bitrate_kbps: target_kbps,
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(%error, kbps = target_kbps, "encoder bitrate change failed");
+                }
+            }
+            applied_bitrate_kbps = target_kbps;
         }
         let Some(frame) = input
             .lock()
@@ -929,10 +1076,10 @@ fn host_name() -> String {
         .unwrap_or_else(|_| "DuoCast Host".to_owned())
 }
 
-fn new_h264_encoder() -> Result<Encoder, SessionError> {
+fn new_h264_encoder(bitrate_bps: u32) -> Result<Encoder, SessionError> {
     let config = EncoderConfig::new()
         .usage_type(UsageType::ScreenContentRealTime)
-        .bitrate(BitRate::from_bps(VIDEO_BITRATE_BPS))
+        .bitrate(BitRate::from_bps(bitrate_bps))
         .max_frame_rate(FrameRate::from_hz(TARGET_FPS as f32))
         .rate_control_mode(RateControlMode::Bitrate)
         .skip_frames(true)
@@ -1209,6 +1356,82 @@ mod tests {
         };
         assert!(!tls_pinned);
         assert!(fingerprint.is_some());
+    }
+
+    #[test]
+    fn adaptive_bitrate_drops_then_recovers() {
+        let start = Instant::now();
+        let mut adaptive = AdaptiveBitrate::new(start);
+        assert_eq!(adaptive.target_kbps, MAX_VIDEO_KBPS);
+
+        // The two-second cooldown blocks an immediate reaction.
+        assert_eq!(
+            adaptive.observe(start + Duration::from_secs(1), 200, 15.0, 3_900),
+            None
+        );
+        assert_eq!(
+            adaptive.observe(start + Duration::from_secs(3), 200, 15.0, 3_900),
+            Some(3_200)
+        );
+
+        // Five stable samples after the cooldown raise the target by 10%.
+        let mut now = start + Duration::from_secs(8);
+        let mut result = None;
+        for _ in 0..5 {
+            now += Duration::from_millis(100);
+            result = adaptive.observe(now, 10, 15.0, 3_000);
+        }
+        assert_eq!(result, Some(3_520));
+    }
+
+    #[test]
+    fn host_forces_agent_bitrate() {
+        let host = HostLink::start("127.0.0.1:0".parse().unwrap()).expect("host");
+        let listening = wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::Listening { .. })
+        });
+        let HostEvent::Listening { addr } = listening else {
+            unreachable!()
+        };
+        let agent = AgentLink::connect(
+            addr,
+            host.room_id.clone(),
+            host.pair_code.clone(),
+            "Laptop-Test",
+        )
+        .expect("agent");
+        let request = wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::PairRequest { .. })
+        });
+        let HostEvent::PairRequest { id, .. } = request else {
+            unreachable!()
+        };
+        host.approve(id, true);
+        wait_agent(&agent, Duration::from_secs(3), |event| {
+            matches!(event, AgentEvent::Connected { .. })
+        });
+
+        host.force_bitrate(1_200);
+        let changed = wait_agent(&agent, Duration::from_secs(4), |event| {
+            matches!(
+                event,
+                AgentEvent::BitrateChanged {
+                    bitrate_kbps: 1_200
+                }
+            )
+        });
+        assert!(matches!(
+            changed,
+            AgentEvent::BitrateChanged {
+                bitrate_kbps: 1_200
+            }
+        ));
+
+        // The recreated encoder must still produce a decodable frame.
+        agent.submit_frame(96, 54, gradient(96, 54));
+        wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::Frame { .. })
+        });
     }
 
     #[test]

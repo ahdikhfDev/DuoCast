@@ -470,6 +470,9 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                                 parts.push(format!("{:.1} Mbps", bitrate as f32 / 1000.0));
                                 parts.push(format!("{fps:.1} fps"));
                             }
+                            if let Some(target) = app.host_target_kbps {
+                                parts.push(format!("target {:.1} Mbps", target as f32 / 1000.0));
+                            }
                             ui.label(theme::muted(parts.join(" · ")));
                         }
                         ui.add_space(6.0);
@@ -1242,6 +1245,12 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                         ui.label(theme::mono(format!("SAS {sas}")));
                         if let Some(rtt) = app.agent_rtt_ms {
                             ui.label(theme::muted(format!("RTT {rtt} ms")));
+                        }
+                        if let Some(kbps) = app.agent_bitrate_kbps {
+                            ui.label(theme::muted(format!(
+                                "Bitrate {:.1} Mbps",
+                                kbps as f32 / 1000.0
+                            )));
                         }
                         if let Some(fingerprint) = app.agent_fingerprint.as_deref() {
                             let short = if fingerprint.len() > 12 {

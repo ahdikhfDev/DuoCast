@@ -62,6 +62,10 @@ pub enum ControlMessage {
     RequestKeyframe {
         reason: String,
     },
+    SetVideoBitrate {
+        bitrate_kbps: u32,
+        reason: String,
+    },
     SourceState {
         state: SourceState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +162,7 @@ impl ControlMessage {
             Self::StartMedia { .. } => "start_media",
             Self::StopMedia { .. } => "stop_media",
             Self::RequestKeyframe { .. } => "request_keyframe",
+            Self::SetVideoBitrate { .. } => "set_video_bitrate",
             Self::SourceState { .. } => "source_state",
             Self::Stats { .. } => "stats",
             Self::AudioConfig { .. } => "audio_config",
@@ -289,6 +294,10 @@ mod tests {
             },
             ControlMessage::RequestKeyframe {
                 reason: "reconnect".into(),
+            },
+            ControlMessage::SetVideoBitrate {
+                bitrate_kbps: 1_500,
+                reason: "congestion".into(),
             },
             ControlMessage::SourceState {
                 state: SourceState::Capturing,

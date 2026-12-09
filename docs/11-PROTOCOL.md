@@ -25,6 +25,7 @@
 | `start_media` | Host→Agent | `video`, `audio` config | Mulai kirim |
 | `stop_media` | Host→Agent | `reason` | Berhenti kirim |
 | `request_keyframe` | Host→Agent | `reason` | Minta IDR |
+| `set_video_bitrate` | Host→Agent | `bitrate_kbps`, `reason` | Ubah target bitrate |
 | `source_state` | Agent→Host | `state`, `error?` | capture hidup/mati |
 | `stats` | Agent→Host | `rttMs`, `lossPct`, `sendBitrate`, `fps`, `queueMs` | Adaptasi |
 | `audio_config` | Host→Agent | `codec`, `bitrate`, `channels` | Konfigurasi |
