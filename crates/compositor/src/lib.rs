@@ -132,6 +132,15 @@ pub struct Compositor {
     vertices: Vec<Vertex>,
     draws: Vec<DrawRange>,
     test_pattern: TestPattern,
+    readback: Option<PendingReadback>,
+}
+
+struct PendingReadback {
+    buffer: wgpu::Buffer,
+    unpadded: usize,
+    padded: usize,
+    height: u32,
+    receiver: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
 struct DrawRange {
@@ -273,6 +282,7 @@ impl Compositor {
             vertices: Vec::with_capacity(vertex_capacity),
             draws: Vec::new(),
             test_pattern,
+            readback: None,
         })
     }
 
@@ -354,6 +364,100 @@ impl Compositor {
         drop(mapped);
         readback.unmap();
         Ok(rgba)
+    }
+
+    /// Start an asynchronous readback of the program texture. Returns false when
+    /// the previous readback is still in flight. Poll with
+    /// [`poll_program_readback`] on a later UI tick.
+    pub fn begin_program_readback(&mut self) -> bool {
+        if self.readback.is_some() {
+            return false;
+        }
+        let width = self.canvas.width;
+        let height = self.canvas.height;
+        let unpadded = width as usize * 4;
+        let padded = unpadded.next_multiple_of(256);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("duocast-program-readback-async"),
+            size: (padded * height as usize) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("duocast-program-readback-async-encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.program_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded as u32),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let slice = buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.readback = Some(PendingReadback {
+            buffer,
+            unpadded,
+            padded,
+            height,
+            receiver,
+        });
+        true
+    }
+
+    /// Non-blocking completion check for [`begin_program_readback`].
+    pub fn poll_program_readback(&mut self) -> Result<Option<Vec<u8>>, CompositorError> {
+        let Some(job) = self.readback.as_ref() else {
+            return Ok(None);
+        };
+        let _ = self
+            .device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|error| CompositorError::Readback(error.to_string()))?;
+        let result = match job.receiver.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let _ = self.readback.take();
+                return Err(CompositorError::Readback(
+                    "callback readback terputus".into(),
+                ));
+            }
+        };
+        let job = self.readback.take().expect("readback in flight");
+        result.map_err(|error| CompositorError::Readback(error.to_string()))?;
+        let slice = job.buffer.slice(..);
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|error| CompositorError::Readback(error.to_string()))?;
+        let mut rgba = Vec::with_capacity(job.unpadded * job.height as usize);
+        for row in 0..job.height as usize {
+            let start = row * job.padded;
+            rgba.extend_from_slice(&mapped[start..start + job.unpadded]);
+        }
+        drop(mapped);
+        job.buffer.unmap();
+        Ok(Some(rgba))
     }
 
     /// True when the active wgpu backend can import a D3D11 shared texture.
@@ -438,6 +542,7 @@ impl Compositor {
         if self.canvas == canvas {
             return;
         }
+        self.readback = None;
         let (texture, view) = create_program_texture(&self.device, canvas);
         self.program_texture = texture;
         self.program_view = view;
@@ -1085,6 +1190,35 @@ mod tests {
         // Agent half carries the dark placeholder, never the red host frame.
         let agent = pixel(&frame, 241, 90);
         assert!(agent[0] < 80 && agent[2] > agent[0], "agent={agent:?}");
+    }
+
+    #[test]
+    fn gpu_async_readback_completes_without_blocking() {
+        let Some((device, queue)) = gpu_device() else {
+            return;
+        };
+        let canvas = CanvasSize::new(TEST_WIDTH, TEST_HEIGHT);
+        let mut compositor = Compositor::new(&device, &queue, canvas).expect("compositor");
+        let scene = Scene::from_preset("async", "async", LayoutPreset::SideBySide, canvas);
+        compositor.render(&scene);
+        assert!(compositor.begin_program_readback());
+        assert!(
+            !compositor.begin_program_readback(),
+            "only one readback may be in flight"
+        );
+        let mut frame = None;
+        for _ in 0..100 {
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("device poll");
+            if let Some(pixels) = compositor.poll_program_readback().expect("readback") {
+                frame = Some(pixels);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let frame = frame.expect("async readback completed");
+        assert_eq!(frame.len(), TEST_WIDTH as usize * TEST_HEIGHT as usize * 4);
     }
 
     /// A cover-fitted source is larger than its item rect. The scissor must clip

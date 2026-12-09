@@ -195,6 +195,7 @@ pub struct DuoCastApp {
     pub live_session_id: Option<i64>,
     pub disk_check_at: Instant,
     pub disk_warned: bool,
+    pub live_frame_audio: Option<Vec<f32>>,
     pub host_link: Option<HostLink>,
     pub agent_link: Option<AgentLink>,
     pub discovery: Option<Discovery>,
@@ -309,6 +310,7 @@ impl DuoCastApp {
             live_session_id: None,
             disk_check_at: Instant::now(),
             disk_warned: false,
+            live_frame_audio: None,
             host_link: None,
             agent_link: None,
             discovery: None,
@@ -711,10 +713,10 @@ impl DuoCastApp {
             return;
         }
         self.live_last_frame_at = now;
-        let Some(compositor) = self.compositor.as_ref() else {
+        let Some(compositor) = self.compositor.as_mut() else {
             return;
         };
-        let rgba = match compositor.read_program_rgba() {
+        let rgba = match compositor.poll_program_readback() {
             Ok(rgba) => rgba,
             Err(error) => {
                 tracing::warn!(%error, "program readback failed; stopping live output");
@@ -726,11 +728,30 @@ impl DuoCastApp {
                 return;
             }
         };
-        let target = (duocast_audio::SAMPLE_RATE as usize * duocast_audio::CHANNELS) / fps as usize;
-        let mut audio = Vec::with_capacity(target);
-        let take = self.live_audio.len().min(target);
-        audio.extend(self.live_audio.drain(..take));
-        audio.resize(target, 0.0);
+        let Some(rgba) = rgba else {
+            // No completed frame yet. Keep one readback in flight; the audio
+            // for it is captured when the copy is submitted.
+            if compositor.begin_program_readback() {
+                let target =
+                    (duocast_audio::SAMPLE_RATE as usize * duocast_audio::CHANNELS) / fps as usize;
+                let mut next = Vec::with_capacity(target);
+                let take = self.live_audio.len().min(target);
+                next.extend(self.live_audio.drain(..take));
+                next.resize(target, 0.0);
+                self.live_frame_audio = Some(next);
+            }
+            return;
+        };
+        let audio = self.live_frame_audio.take().unwrap_or_default();
+        if compositor.begin_program_readback() {
+            let target =
+                (duocast_audio::SAMPLE_RATE as usize * duocast_audio::CHANNELS) / fps as usize;
+            let mut next = Vec::with_capacity(target);
+            let take = self.live_audio.len().min(target);
+            next.extend(self.live_audio.drain(..take));
+            next.resize(target, 0.0);
+            self.live_frame_audio = Some(next);
+        }
         let result = self
             .live
             .as_ref()
@@ -1691,6 +1712,7 @@ impl DuoCastApp {
                 self.live_audio.clear();
                 self.live_dropped_audio_frames = 0;
                 self.live_last_frame_at = Instant::now();
+                self.live_frame_audio = None;
                 if let Some(db) = self.db.as_mut() {
                     match db.start_session("default") {
                         Ok(id) => self.live_session_id = Some(id),
@@ -1757,6 +1779,7 @@ impl DuoCastApp {
         self.live_status = status;
         self.live_audio.clear();
         self.live_dropped_audio_frames = 0;
+        self.live_frame_audio = None;
         self.toast("Go Live dihentikan.", ToastKind::Info);
     }
 

@@ -1,6 +1,6 @@
 # 08 — Encoding & Streaming Outputs
 
-> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture back from wgpu, pairs each frame with `MixClock` stereo audio, and uses one FFmpeg tee process for 2-4 endpoints, so the program is encoded once and the same packets reach every target. `--program-test` verified three byte-identical 1920x1080@30 files (60 frames each, zero drops); `--rtmp-fanout-test` sent the same encode to three RTMP listeners (60 frames each); `--rtmp-test` published to RTMP plus a local MKV with a deliberately dead slave; UI Go Live recorded a 1920x1080@60 MKV. External platform auth remains untested.
+> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture asynchronously and pairs each frame with `MixClock` stereo audio; one FFmpeg tee process for 2-4 endpoints means the program is encoded once and the same packets reach every target. `--program-test` verified three byte-identical 1920x1080@30 files (60 frames each, zero drops); `--rtmp-fanout-test` sent the same encode to three RTMP listeners (60 frames each); `--rtmp-test` published to RTMP plus a local MKV with a deliberately dead slave; UI Go Live recorded a 1920x1080@60 MKV. External platform auth remains untested.
 
 ## Goal
 
@@ -27,6 +27,7 @@ audio_mix (48kHz stereo)
 ### Implemented sidecar slice (2026-12-09)
 
 - `duocast-output::LiveSession` uses one FFmpeg child with the `tee` muxer when 2-4 endpoints are active. The UI submits the composed RGBA frame (read back from the program texture) plus exactly one frame of `MixClock` stereo audio; the one process encodes H.264/AAC once and muxes the same packets to every slave. Three 1080p30 files were byte-identical.
+- The UI readback is asynchronous: one copy/map is in flight, polled with `PollType::Poll`, and the frame is submitted on a later UI tick. Audio is captured when the copy is submitted so the pair stays aligned; the synchronous `read_program_rgba` remains for CLI/tests.
 - A single endpoint keeps the independent publisher (one FFmpeg, per-output reconnect). Shared tee sessions use `onfail=ignore` for RTMP slaves, so one rejected ingest does not stop the others, but the failed slave is only re-added when Go Live restarts. If a recording is part of the shared session, automatic retry is disabled because restarting would truncate the file.
 - The queue is two frames deep. If an output falls behind, frames are dropped and counted instead of growing latency.
 - Network failures retry with 1/2/4/8/15 s backoff and stop after 5 attempts; missing FFmpeg, no hardware encoder, and local recording failures are fatal.

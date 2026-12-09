@@ -161,7 +161,7 @@ On this machine the GNU toolchain override is required because `rust-toolchain.t
 ```text
 duocast             3 passed
 duocast-capture     8 passed (video, meters, PCM decode, resampler input)
-duocast-compositor  7 passed (4 of them read pixels back from a real GPU)
+duocast-compositor  8 passed (5 of them read pixels back from a real GPU, including async readback)
 duocast-core       56 passed
 duocast-protocol   30 passed
 duocast-storage    12 passed
@@ -170,7 +170,7 @@ duocast-transport  10 passed (QUIC, expiry, rate limit, resume token, certificat
 duocast-session     9 passed (H.264 link, keyframe, RTT/stats, adaptive bitrate, resume, pin fallback, Opus audio, clock offset, Host-restart reconnect)
 duocast-audio      18 passed (gain, mix/limit, mute fade, sine RMS, WAV, Opus, PLC, jitter, clock, drift, resampler)
 duocast-ui          3 passed (monitor hotplug selection, UTC session timestamp)
-total             165 passed, 0 failed
+total             166 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -296,7 +296,7 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 
 | DoD item | Status | Evidence |
 |---|---|---|
-| Hardware H.264 encode | **Partial (output + UI)** | `duocast-output` runs FFmpeg as a sidecar and selects `h264_mf`/`h264_qsv`/`h264_nvenc` (no x264). With more than one endpoint it uses one FFmpeg tee process, so the program is encoded once and the same packets are muxed to every target. `--program-test` produced three byte-identical files from one encode: 60 frames each, H.264 + AAC, 154,183 bytes, 0 dropped. The Agent preview still uses OpenH264. |
+| Hardware H.264 encode | **Partial (output + UI)** | `duocast-output` runs FFmpeg as a sidecar and selects `h264_mf`/`h264_qsv`/`h264_nvenc` (no x264). With more than one endpoint it uses one FFmpeg tee process, so the program is encoded once and the same packets are muxed to every target. `--program-test` produced three byte-identical files from one encode: 60 frames each, H.264 + AAC, 154,183 bytes, 0 dropped. The UI now reads the program texture back asynchronously (one copy in flight, polled without blocking). The Agent preview still uses OpenH264. |
 | RTMP publish | **Partial (loopback proven)** | Go Live builds `rtmp_url + "/" + key` from SQLite/keychain destinations. `--rtmp-test` runs one shared encode to a real FFmpeg RTMP listener, a deliberately dead RTMP slave, and a local MKV: the dead slave was flagged while the good RTMP and recording stayed live. `--rtmp-fanout-test` sent one encode to **three** RTMP listeners (ports 19400-19402): each received 60 H.264 frames + AAC 48 kHz stereo (about 154,098 bytes), 0 dropped. Explicit 401/403/Unauthorized log responses are classified fatal so a wrong key stops instead of retrying; an external platform auth test is still missing. |
 | Connection test | **Done (TCP only)** | `--connection-test <url>` and the per-destination "Tes" button resolve the ingest and open a TCP connection with a 3 s timeout; the RTMP handshake is never sent, so nothing is published and the key is not verified. `--connection-self-test` proved a reachable local listener and rejected a closed port. |
 | Audio AAC + mux | **Done (file + UI)** | `Publisher::start_with_audio` feeds 48 kHz stereo f32 over a loopback TCP input; FFmpeg encodes AAC 160 kbps and muxes it with H.264. `--output-test` produces H.264 + AAC; `--program-test` produced 2 s of 48 kHz stereo AAC; UI Go Live recorded 54 video frames + 48 kHz stereo AAC. In shared mode the same AAC packets go to all tee slaves. |
@@ -431,7 +431,7 @@ The app labels these boundaries: **Go Live** now starts the encoder and shows pe
 17. **Adaptive bitrate is heuristic** — it reacts to RTT, fps and the Agent's reported send bitrate, not measured packet loss or an explicit bandwidth probe, and it recreates the OpenH264 encoder on each change. Validate the policy on a real two-machine LAN before trusting the numbers.
 18. **Audio capture is Windows-only and partially validated** — WASAPI auto-convert provides f32 stereo 48 kHz, and the two-second ring test captured 91,680 system frames (played tone) and 77,280 mic frames (silent). Non-48 kHz formats now go through a linear resampler; audio hotplug restarts the audio threads when the default endpoint changes, but a physical device swap is untested. Opus, QUIC datagrams, jitter, gap PLC and the live Agent→Host mixer are validated (`--audio-link-test`, `agent_sends_opus_audio_to_host`, host-clock.png); the mix is clock-paced and sample-slip drift-corrected. Ping/Pong maps the Agent clock, video is held 60 ms, and the estimated A/V skew is -5 ms on loopback, but the clap/beep validation is not done; packet-loss injection is also not tested end-to-end.
 19. **FFmpeg is a sidecar dependency** — the output pipeline needs an external FFmpeg with `h264_mf`/`h264_qsv`/`h264_nvenc`. This lab used `C:\Users\ahdik\.local\bin\ffmpeg.exe`; a shipped build must bundle an LGPL build with notices/source offer or link FFmpeg/Media Foundation. No GPL x264 is selected.
-20. **Program readback is synchronous on the UI thread** — each output frame does `copy_texture_to_buffer` + `map_async` + `device.poll(wait)`. At 1920x1080x60 this moved 8.3 MB per frame and still held 60 fps on the lab machine, but a slower GPU/UI could stutter. A dedicated readback thread with a double buffer/fence is the next optimization. The audio path uses a loopback TCP input to FFmpeg (f32le → AAC). Free-space checks use `GetDiskFreeSpaceExW` on Windows; other platforms skip the guard.
+20. **Program readback is asynchronous but still on the UI thread** — one copy/map is in flight; the UI polls with `PollType::Poll` and submits the frame on a later tick, so it no longer calls `device.poll(wait)` for every live frame. Audio is captured when the copy is submitted, keeping the pair aligned. The UI run recorded 51 frames in 0.87 s (~59 fps effective). A dedicated readback thread/fence is still a possible optimization for slower GPUs. The audio path uses a loopback TCP input to FFmpeg (f32le → AAC). Free-space checks use `GetDiskFreeSpaceExW` on Windows; other platforms skip the guard.
 21. **Shared tee mode trades per-output recovery for one encode** - with 2-4 endpoints, one FFmpeg process encodes once and tee muxes the packets; three file outputs were byte-identical and RTMP + recording worked. A failed RTMP slave is detected from the tee log and gets a recovery publisher (a second encoder only for that output), so the healthy outputs keep the shared encode; `--recovery-test` proved a killed listener reconnects. A recording slave is never retried. External platform auth and three remote RTMP targets outside loopback remain unverified.
 22. **Close while live minimizes to the taskbar, not a tray** - the X is cancelled while Go Live is active so the stream keeps running; the user restores the window and presses Stop. A system-tray icon/background mode is not implemented. The connection test only proves TCP reachability; it does not negotiate TLS or validate the stream key.
 
@@ -441,7 +441,7 @@ The app labels these boundaries: **Go Live** now starts the encoder and shows pe
 2. Publish to an external platform with a throwaway key and verify 401/403 handling; loopback already covers three concurrent outputs and a killed/restarted listener.
 3. Add crash-safe fragmented MP4, a system-tray icon (close currently minimizes to the taskbar), and a clean runtime stop for only the recording slave.
 4. Bundle or link an LGPL FFmpeg build; remove the PATH dependency.
-5. Move program readback off the UI thread (fence/double buffer) and measure 1080p60 CPU/GPU cost.
+5. Measure async readback on slower GPUs and consider a dedicated readback thread/fence; the UI path no longer blocks per frame.
 6. Hardware H.264 for the Agent preview remains separate (OpenH264 software today).
 
 ## Validation remaining
