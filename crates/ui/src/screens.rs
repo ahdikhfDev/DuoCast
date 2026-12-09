@@ -411,11 +411,17 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                         }
                         let remaining = duocast_session::PAIRING_TTL
                             .saturating_sub(app.host_started_at.elapsed());
-                        ui.label(theme::muted(format!(
-                            "Kode berlaku {}:{:02}",
-                            remaining.as_secs() / 60,
-                            remaining.as_secs() % 60
-                        )));
+                        if remaining.is_zero() && app.host_trusted_peer {
+                            ui.label(theme::muted(
+                                "Kode kedaluwarsa · sesi trusted tetap bisa reconnect",
+                            ));
+                        } else {
+                            ui.label(theme::muted(format!(
+                                "Kode berlaku {}:{:02}",
+                                remaining.as_secs() / 60,
+                                remaining.as_secs() % 60
+                            )));
+                        }
                         ui.add_space(6.0);
                         if let Some(pair) = app.pending_pair.clone() {
                             ui.label(theme::body(format!("{} minta izin", pair.device)));

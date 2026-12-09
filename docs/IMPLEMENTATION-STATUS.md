@@ -165,9 +165,9 @@ duocast-compositor  7 passed (4 of them read pixels back from a real GPU)
 duocast-core       56 passed
 duocast-protocol   30 passed
 duocast-storage    11 passed
-duocast-transport   7 passed (QUIC, expiry, rate limit)
-duocast-session     3 passed (H.264 link, keyframe, RTT/stats, rejection, Host-restart reconnect)
-total             122 passed, 0 failed
+duocast-transport   9 passed (QUIC, expiry, rate limit, resume token)
+duocast-session     4 passed (H.264 link, keyframe, RTT/stats, resume, rejection, Host-restart reconnect)
+total             125 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -199,8 +199,9 @@ total             122 passed, 0 failed
 | Session runtime | **Done** | `crates/session` turns async QUIC into pollable Host/Agent events; dedicated runtime thread per link |
 | Screen preview path | **Done (H.264)** | Agent CPU capture → OpenH264 (screen-content, 4 Mbps, 15 fps) → QUIC frame envelope → Host OpenH264 decode → compositor laptop source; [host-linked.png](screenshots/host-linked.png), [agent-linked.png](screenshots/agent-linked.png) |
 | H.264 encode/decode | **Done (software)** | OpenH264 BSD-2-Clause built from source; IDR/I/P flags, SPS/PPS on the keyframe, decoder size follows the stream |
-| Auto-reconnect | **Done (backoff)** | Agent detects `CONNECTION_CLOSE`, retries 1/2/4/8/8 s with the same room/code; Host approval is repeated; test restarts the Host on the same UDP address and receives a new frame |
+| Auto-reconnect | **Done (backoff)** | Agent detects `CONNECTION_CLOSE`, retries 1/2/4/8/8 s with the same room/code; a trusted token skips approval while the Host process stays alive; test restarts the Host and receives a new frame after re-approval |
 | Pairing expiry + rate limit | **Done** | Room TTL 10 min → `ROOM_EXPIRED`; 5 wrong attempts per IP in 10 min → 10 min `RATE_LIMITED` block; Host UI shows a countdown and “Kode baru”. Tests: `room_expires_after_ttl`, `five_wrong_codes_block_the_ip` |
+| Trusted-session resume | **Done** | The Host issues a 32-byte token after the first approval; the Agent stores it in memory and presents it on reconnect. A matching token skips both the 10-minute code window and the approval dialog, and survives until the Host process restarts. UI shows "tersambung ulang". Tests: `resume_token_skips_a_second_approval`, `resume_token_comparison_is_exact`, `agent_resumes_without_a_second_approval` |
 | mDNS discovery | **Done** | Host advertises `_duocast._udp.local.` with room/proto/host; Agent browses, prefers an address on its own subnet, and fills IP + room in the UI. Pair code is not advertised. |
 | Discovery test | **Done** | `--discover-test` found `THIRTY` at `192.168.1.200:47800`, room `D6P27N4A508D`, proto 1 |
 | Keyframe request | **Done** | Host sends `request_keyframe` on session start and decode error; Agent receives it on a background control task, forces an OpenH264 IDR, and the UI shows `IDR` on the next frame |
@@ -275,7 +276,7 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | Shared-texture import on DX12/non-Vulkan | Only the Vulkan D3D11 import is implemented; other backends use the 960×540 CPU path | Phase 3 follow-up |
 | Adapter LUID matching | `PowerPreference::LowPower` is a heuristic; mismatched wgpu/WGC adapters fall back to CPU | Phase 3 follow-up |
 | Window capture / DXGI fallback | Monitor WGC only, unchanged from Phase 2 | Phase 2/4 follow-up |
-| RTT/stats/bitrate loop | mDNS, manual IP, reconnect, keyframes and RTT/peer stats work; adaptive bitrate does not | Phase 4 |
+| RTT/stats/bitrate loop | mDNS, manual IP, reconnect, keyframes, RTT/peer stats and trusted resume work; adaptive bitrate does not | Phase 4 |
 | Hardware H.264 + adaptive bitrate | Software OpenH264 works; NVENC/QSV/MF and bitrate adaptation are not wired | Phase 4 / 6 |
 | Relay forwarding across NAT | Skeleton only | Phase 7 |
 | Opus transport, jitter buffer, clock sync, mixer DSP | Capture levels only; no encoded media or mix | Phase 5 |
@@ -302,12 +303,12 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 13. **H.264 is software-only** — OpenH264 encodes/decodes on the CPU. The local FFmpeg has Media Foundation/NVENC/QSV encoders, but no FFmpeg is linked; the shipped build must use an LGPL-compatible path (no GPL x264). Pairing expiry/rate limiting are now in memory; a Host restart clears the block list.
 14. **Agent preview is CPU-bound** — the Agent captures 960×540 RGBA and converts to YUV/H.264 at 15 fps. The shared GPU texture is not yet fed into a hardware encoder. Expect higher CPU on the Agent than the Host until GPU encode lands. OpenH264 source builds may also need nasm/cmake on the macOS/Linux CI runners.
 15. **Discovery depends on multicast** — mDNS needs UDP 5353 multicast; public Wi-Fi/VLANs may block it. Manual `IP + code` remains the fallback. The Host binds `0.0.0.0:47800` and Windows Firewall must allow both mDNS and the QUIC port.
-16. **Reconnect repeats approval** — the Agent retries 1/2/4/8/8 s, but the Host treats every connection as a new pairing, so the user must approve again. A trusted-session resume token is future work. Rate-limit blocks are per Host process and reset on restart.
+16. **Trusted resume is process-scoped** — a matching token skips the approval dialog and the expired code window, but only while the same Host process runs. A Host restart clears the token and the Agent falls back to the 6-digit code + approval. The token lives only in Agent memory, so an Agent restart also requires approval. Rate-limit blocks are per Host process and reset on restart.
 
 ## Next phase — finish Phase 4
 
 1. Move H.264 to a hardware encoder (Media Foundation / NVENC / QSV first; keep the GPL `libx264` path out of the shipped build) and feed the existing uni-stream framing.
-2. Replace repeated reconnect approval with a trusted-session resume token, pin the TLS certificate after first trust, and feed RTT/bitrate into an adaptive bitrate loop.
+2. Pin the TLS certificate after first trust and feed RTT/bitrate into an adaptive bitrate loop.
 3. Feed the Agent's GPU shared texture or a hardware encoder surface directly so preview/encode do not drop back to CPU.
 4. Add monitor hotplug/source-lost recovery while the output stays alive.
 5. Keep the test-pattern and WASAPI paths for deterministic CI.

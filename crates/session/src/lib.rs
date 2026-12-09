@@ -69,6 +69,7 @@ pub enum HostEvent {
     Ready {
         device: String,
         sas: String,
+        resumed: bool,
     },
     Frame {
         sequence: u64,
@@ -94,6 +95,7 @@ pub enum AgentEvent {
     Connected {
         sas: String,
         remote: String,
+        resumed: bool,
     },
     FrameSent {
         frame_id: u32,
@@ -168,6 +170,7 @@ pub struct HostLink {
     latest: Arc<Mutex<Option<RemoteFrame>>>,
     stop: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
+    kick_peer: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -192,6 +195,7 @@ impl HostLink {
         let latest = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let keyframe_request = Arc::new(AtomicBool::new(false));
+        let kick_peer = Arc::new(AtomicBool::new(false));
         let approver = Arc::new(UiApprover {
             events: event_tx.clone(),
             commands: Mutex::new(command_rx),
@@ -201,6 +205,7 @@ impl HostLink {
         let latest_for_thread = Arc::clone(&latest);
         let stop_for_thread = Arc::clone(&stop);
         let keyframe_for_thread = Arc::clone(&keyframe_request);
+        let kick_for_thread = Arc::clone(&kick_peer);
         let thread = std::thread::Builder::new()
             .name("duocast-host-link".into())
             .spawn(move || {
@@ -222,6 +227,7 @@ impl HostLink {
                     latest_for_thread,
                     stop_for_thread,
                     keyframe_for_thread,
+                    kick_for_thread,
                 ));
             })
             .map_err(|error| SessionError::Thread(error.to_string()))?;
@@ -234,12 +240,19 @@ impl HostLink {
             latest,
             stop,
             keyframe_request,
+            kick_peer,
             thread: Some(thread),
         })
     }
 
     pub fn request_keyframe(&self) {
         self.keyframe_request.store(true, Ordering::Release);
+    }
+
+    /// Drop the current Agent connection while the Host keeps listening. The
+    /// Agent reconnects with its trusted-session token.
+    pub fn kick_peer(&self) {
+        self.kick_peer.store(true, Ordering::Release);
     }
 
     pub fn try_event(&self) -> Option<HostEvent> {
@@ -281,6 +294,7 @@ async fn host_loop(
     latest: Arc<Mutex<Option<RemoteFrame>>>,
     stop: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
+    kick_peer: Arc<AtomicBool>,
 ) {
     let advertise_room = room.clone();
     let server = match HostServer::bind(bind, room, approver) {
@@ -330,6 +344,7 @@ async fn host_loop(
         let _ = events.send(HostEvent::Ready {
             device: session.peer().device_name.clone(),
             sas: session.sas().to_owned(),
+            resumed: session.is_resumed(),
         });
         let _ = session
             .send_control(&ControlMessage::RequestKeyframe {
@@ -436,6 +451,10 @@ async fn host_loop(
         };
         loop {
             if stop.load(Ordering::Acquire) {
+                session.close();
+                break;
+            }
+            if kick_peer.swap(false, Ordering::AcqRel) {
                 session.close();
                 break;
             }
@@ -620,11 +639,12 @@ async fn agent_loop(
     stop: Arc<AtomicBool>,
 ) {
     let mut attempt = 0usize;
+    let mut resume_token: Option<String> = None;
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
-        let connect = AgentSession::connect(
+        let connect = AgentSession::connect_with_resume(
             addr,
             JoinRoom {
                 room_id: room_id.clone(),
@@ -632,17 +652,21 @@ async fn agent_loop(
             },
             device_name.clone(),
             std::env::consts::OS,
+            resume_token.clone(),
         )
         .await;
         match connect {
             Ok(mut session) => {
                 attempt = 0;
+                resume_token = session.resume_token().map(str::to_owned);
+                let resumed = session.is_resumed();
                 let sas = session.sas().to_owned();
                 *sas_slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(sas.clone());
                 if events
                     .send(AgentEvent::Connected {
                         sas,
                         remote: addr.to_string(),
+                        resumed,
                     })
                     .is_err()
                 {
@@ -1026,6 +1050,58 @@ mod tests {
         };
         assert!(bitrate_kbps > 0);
         assert!(fps > 0.0);
+    }
+
+    #[test]
+    fn agent_resumes_without_a_second_approval() {
+        let host = HostLink::start("127.0.0.1:0".parse().unwrap()).expect("host");
+        let listening = wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::Listening { .. })
+        });
+        let HostEvent::Listening { addr } = listening else {
+            unreachable!()
+        };
+        let agent = AgentLink::connect(
+            addr,
+            host.room_id.clone(),
+            host.pair_code.clone(),
+            "Laptop-Test",
+        )
+        .expect("agent");
+        let request = wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::PairRequest { .. })
+        });
+        let HostEvent::PairRequest { id, .. } = request else {
+            unreachable!()
+        };
+        host.approve(id, true);
+        let ready = wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::Ready { .. })
+        });
+        assert!(matches!(ready, HostEvent::Ready { resumed: false, .. }));
+        let connected = wait_agent(&agent, Duration::from_secs(3), |event| {
+            matches!(event, AgentEvent::Connected { .. })
+        });
+        assert!(matches!(
+            connected,
+            AgentEvent::Connected { resumed: false, .. }
+        ));
+
+        // Drop the connection on the Host side without stopping the server.
+        // The Agent reconnects with the token from the first approval, so the
+        // Host must not ask for approval again.
+        host.kick_peer();
+        let resumed = wait_host(&host, Duration::from_secs(6), |event| {
+            matches!(event, HostEvent::Ready { resumed: true, .. })
+        });
+        assert!(matches!(resumed, HostEvent::Ready { resumed: true, .. }));
+        let reconnected = wait_agent(&agent, Duration::from_secs(6), |event| {
+            matches!(event, AgentEvent::Connected { resumed: true, .. })
+        });
+        assert!(matches!(
+            reconnected,
+            AgentEvent::Connected { resumed: true, .. }
+        ));
     }
 
     #[test]

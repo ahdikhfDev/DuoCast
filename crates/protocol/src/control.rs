@@ -22,6 +22,10 @@ pub enum ControlMessage {
         /// reject a missing/incorrect code on LAN pairing.
         #[serde(default)]
         pair_code: String,
+        /// Opaque token issued after a previous approval. When it matches the
+        /// Host's current token the Host can resume without a new approval.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_token: Option<String>,
     },
     HelloAck {
         proto: u16,
@@ -36,6 +40,13 @@ pub enum ControlMessage {
     },
     Approve {
         approved: bool,
+        /// Opaque token the Agent can present to resume without a new
+        /// PairRequest. Only sent when `approved` is true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_token: Option<String>,
+        /// True when the Host accepted this connection via its resume token.
+        #[serde(default)]
+        resumed: bool,
     },
     Reject {
         code: String,
@@ -251,6 +262,7 @@ mod tests {
                 platform: "windows".into(),
                 pubkey: "BASE64".into(),
                 pair_code: "123456".into(),
+                resume_token: Some("resume-token".into()),
             },
             ControlMessage::HelloAck {
                 proto: 1,
@@ -259,7 +271,11 @@ mod tests {
                 sas: "7K3M9Q".into(),
                 room_id: "R7K2M9QX4A1B".into(),
             },
-            ControlMessage::Approve { approved: true },
+            ControlMessage::Approve {
+                approved: true,
+                resume_token: Some("resume-token".into()),
+                resumed: false,
+            },
             ControlMessage::Reject {
                 code: "PAIR_REJECTED".into(),
                 message: "Host menolak".into(),
@@ -355,11 +371,16 @@ mod tests {
 
     #[test]
     fn incremental_take_frame_waits_for_complete_payload() {
-        let frame = encode_frame(&ControlMessage::Approve { approved: true }).unwrap();
+        let approve = ControlMessage::Approve {
+            approved: true,
+            resume_token: None,
+            resumed: false,
+        };
+        let frame = encode_frame(&approve).unwrap();
         assert!(take_frame(&frame[..2]).unwrap().is_none());
         let (message, used) = take_frame(&frame).unwrap().unwrap();
         assert_eq!(used, frame.len());
-        assert_eq!(message, ControlMessage::Approve { approved: true });
+        assert_eq!(message, approve);
     }
 
     #[test]

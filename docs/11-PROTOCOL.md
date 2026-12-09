@@ -18,9 +18,9 @@
 
 | Type | Arah | Field wajib | Tujuan |
 |---|---|---|---|
-| `hello` | Agent→Host | `proto`, `roomId`, `deviceName`, `platform`, `pubkey` | Meminta pairing |
+| `hello` | Agent→Host | `proto`, `roomId`, `deviceName`, `platform`, `pubkey`; `resumeToken?` | Meminta pairing / resume |
 | `hello_ack` | Host→Agent | `proto`, `hostName`, `pubkey`, `sas` | Menerima, memberi kunci |
-| `approve` | Host→Agent | `approved: true` | Persetujuan pengguna |
+| `approve` | Host→Agent | `approved: true`; `resumeToken?`, `resumed` | Persetujuan pengguna + token resume |
 | `reject` | Host→Agent | `code`, `message` | Ditolak |
 | `start_media` | Host→Agent | `video`, `audio` config | Mulai kirim |
 | `stop_media` | Host→Agent | `reason` | Berhenti kirim |

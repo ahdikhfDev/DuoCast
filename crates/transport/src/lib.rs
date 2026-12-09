@@ -121,6 +121,7 @@ pub struct HostServer {
     approver: Arc<dyn PairingApprover>,
     expires_at: Instant,
     attempts: Mutex<HashMap<IpAddr, AttemptState>>,
+    resume_token: String,
 }
 
 impl HostServer {
@@ -173,6 +174,7 @@ impl HostServer {
             approver,
             expires_at: Instant::now() + ttl,
             attempts: Mutex::new(HashMap::new()),
+            resume_token: new_resume_token(),
         })
     }
 
@@ -190,8 +192,12 @@ impl HostServer {
         self.endpoint.close(0u32.into(), b"shutdown");
     }
 
-    /// Accept one Agent connection, run the pairing handshake and return an
-    /// encrypted session. Call repeatedly for serial reconnects.
+    /// The token a previously approved Agent can use to skip the approval
+    /// dialog while this Host process is alive.
+    pub fn resume_token(&self) -> &str {
+        &self.resume_token
+    }
+
     fn is_blocked(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
         let mut attempts = self
@@ -261,6 +267,7 @@ impl HostServer {
             platform,
             pubkey,
             pair_code,
+            resume_token,
         } = hello
         else {
             let error = reject(&mut send, "PROTOCOL_MISMATCH", "hello tidak valid").await;
@@ -276,14 +283,6 @@ impl HostServer {
             .await);
         }
         let remote_ip = connection.remote_address().ip();
-        if Instant::now() >= self.expires_at {
-            return Err(reject(
-                &mut send,
-                "ROOM_EXPIRED",
-                "Kode pairing sudah kedaluwarsa; buat kode baru di Host.",
-            )
-            .await);
-        }
         if self.is_blocked(remote_ip) {
             return Err(reject(
                 &mut send,
@@ -296,19 +295,33 @@ impl HostServer {
             self.record_failure(remote_ip);
             return Err(reject(&mut send, "ROOM_NOT_FOUND", "room tidak cocok").await);
         }
-        if pair_code != self.room.pair_code {
-            warn!(room = %room_id, "wrong pairing code");
-            let blocked = self.record_failure(remote_ip);
-            return Err(if blocked {
-                reject(
+        // A trusted resume bypasses both the pairing-code window and the
+        // approval dialog; the token is only issued after a manual approval
+        // and dies with this Host process.
+        let resumed = resume_token_matches(&self.resume_token, resume_token.as_deref());
+        if !resumed {
+            if Instant::now() >= self.expires_at {
+                return Err(reject(
                     &mut send,
-                    "RATE_LIMITED",
-                    "Terlalu banyak percobaan. Coba lagi dalam 10 menit.",
+                    "ROOM_EXPIRED",
+                    "Kode pairing sudah kedaluwarsa; buat kode baru di Host.",
                 )
-                .await
-            } else {
-                reject(&mut send, "UNAUTHORIZED", "kode pairing salah").await
-            });
+                .await);
+            }
+            if pair_code != self.room.pair_code {
+                warn!(room = %room_id, "wrong pairing code");
+                let blocked = self.record_failure(remote_ip);
+                return Err(if blocked {
+                    reject(
+                        &mut send,
+                        "RATE_LIMITED",
+                        "Terlalu banyak percobaan. Coba lagi dalam 10 menit.",
+                    )
+                    .await
+                } else {
+                    reject(&mut send, "UNAUTHORIZED", "kode pairing salah").await
+                });
+            }
         }
         self.clear_failures(remote_ip);
         // A manual IP + code join has no room id yet; the Host supplies it in
@@ -344,13 +357,24 @@ impl HostServer {
             sas: sas.clone(),
             agent_public: agent_public_base64(&agent_public),
         };
-        if !self.approver.approve(&request) {
-            return Err(reject(&mut send, "PAIR_REJECTED", "Host menolak pairing").await);
+        if !resumed {
+            if !self.approver.approve(&request) {
+                return Err(reject(&mut send, "PAIR_REJECTED", "Host menolak pairing").await);
+            }
+        } else {
+            info!(device = %device_name, "resumed trusted session");
         }
 
         timeout(
             HANDSHAKE_TIMEOUT,
-            write_plain(&mut send, &ControlMessage::Approve { approved: true }),
+            write_plain(
+                &mut send,
+                &ControlMessage::Approve {
+                    approved: true,
+                    resume_token: Some(self.resume_token.clone()),
+                    resumed,
+                },
+            ),
         )
         .await
         .map_err(|_| TransportError::Timeout("approve"))??;
@@ -374,6 +398,7 @@ impl HostServer {
             replay: ReplayWindow::new(),
             peer: request,
             sas,
+            resumed,
         })
     }
 }
@@ -384,6 +409,8 @@ pub struct AgentSession {
     media: SessionCipher,
     next_frame_id: u32,
     sas: String,
+    resume_token: Option<String>,
+    resumed: bool,
 }
 
 impl AgentSession {
@@ -392,6 +419,18 @@ impl AgentSession {
         room: JoinRoom,
         device_name: impl Into<String>,
         platform: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        Self::connect_with_resume(addr, room, device_name, platform, None).await
+    }
+
+    /// Connect with the resume token issued by a previous approval. When the
+    /// Host still knows the token, it skips the approval dialog.
+    pub async fn connect_with_resume(
+        addr: SocketAddr,
+        room: JoinRoom,
+        device_name: impl Into<String>,
+        platform: impl Into<String>,
+        resume_token: Option<String>,
     ) -> Result<Self, TransportError> {
         let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().expect("client bind addr"))
             .map_err(|error| TransportError::Endpoint(error.to_string()))?;
@@ -417,6 +456,7 @@ impl AgentSession {
             platform: platform.into(),
             pubkey: agent_key.public_base64(),
             pair_code: room.pair_code,
+            resume_token,
         };
         timeout(HANDSHAKE_TIMEOUT, write_plain(&mut send, &hello))
             .await
@@ -473,12 +513,18 @@ impl AgentSession {
         let approval = timeout(HANDSHAKE_TIMEOUT, read_plain(&mut recv))
             .await
             .map_err(|_| TransportError::Timeout("approval"))??;
-        match approval {
-            ControlMessage::Approve { approved: true } => {}
+        let (issued_token, resumed) = match approval {
+            ControlMessage::Approve {
+                approved: true,
+                resume_token,
+                resumed,
+            } => (resume_token, resumed),
             ControlMessage::Reject { code, message } => {
                 return Err(TransportError::Rejected { code, message });
             }
-            ControlMessage::Approve { approved: false } => {
+            ControlMessage::Approve {
+                approved: false, ..
+            } => {
                 return Err(TransportError::Rejected {
                     code: "PAIR_REJECTED".into(),
                     message: "Host menolak pairing".into(),
@@ -490,7 +536,7 @@ impl AgentSession {
                     other.type_name()
                 )));
             }
-        }
+        };
 
         let control = ControlChannel::new(
             send,
@@ -510,11 +556,27 @@ impl AgentSession {
             media,
             next_frame_id: 0,
             sas: computed_sas,
+            resume_token: issued_token,
+            resumed,
         })
     }
 
     pub fn sas(&self) -> &str {
         &self.sas
+    }
+
+    /// Token to present on a later reconnect, issued by the Host approval.
+    pub fn resume_token(&self) -> Option<&str> {
+        self.resume_token.as_deref()
+    }
+
+    /// True when this connection skipped the approval dialog.
+    pub fn is_resumed(&self) -> bool {
+        self.resumed
+    }
+
+    pub fn close(&self) {
+        self.connection.close(0u32.into(), b"agent stop");
     }
 
     pub fn remote_addr(&self) -> SocketAddr {
@@ -529,9 +591,6 @@ impl AgentSession {
         self.control.recv().await
     }
 
-    /// Move the control receive half to a background task. The main session
-    /// keeps the send half, so it can still send video while control messages
-    /// (for example `request_keyframe`) are read concurrently.
     /// Split the control channel so a background task can send pings and
     /// keyframe requests while the session keeps receiving video.
     pub fn split_control(&mut self) -> Option<(ControlSender, ControlReceiver)> {
@@ -590,11 +649,16 @@ pub struct HostSession {
     replay: ReplayWindow,
     peer: PairRequest,
     sas: String,
+    resumed: bool,
 }
 
 impl HostSession {
     pub fn peer(&self) -> &PairRequest {
         &self.peer
+    }
+
+    pub fn is_resumed(&self) -> bool {
+        self.resumed
     }
 
     pub fn sas(&self) -> &str {
@@ -896,9 +960,48 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
+fn new_resume_token() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("OS random source unavailable");
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(token, "{byte:02x}");
+    }
+    token
+}
+
+fn resume_token_matches(expected: &str, provided: Option<&str>) -> bool {
+    let Some(provided) = provided else {
+        return false;
+    };
+    let (expected, provided) = (expected.as_bytes(), provided.as_bytes());
+    if expected.len() != provided.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in expected.iter().zip(provided) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct CountingApprover {
+        calls: AtomicUsize,
+    }
+
+    impl PairingApprover for CountingApprover {
+        fn approve(&self, _request: &PairRequest) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
 
     fn room() -> (HostRoom, JoinRoom) {
         (
@@ -970,6 +1073,59 @@ mod tests {
             .expect("bye timeout")
             .expect("bye");
         assert!(matches!(bye, ControlMessage::Bye { .. }));
+        server.close();
+    }
+
+    #[test]
+    fn resume_token_comparison_is_exact() {
+        assert!(resume_token_matches("abc", Some("abc")));
+        assert!(!resume_token_matches("abc", Some("abd")));
+        assert!(!resume_token_matches("abc", Some("ab")));
+        assert!(!resume_token_matches("abc", None));
+    }
+
+    #[tokio::test]
+    async fn resume_token_skips_a_second_approval() {
+        let (host_room, room) = room();
+        let approver = Arc::new(CountingApprover::default());
+        let server = HostServer::bind("127.0.0.1:0".parse().unwrap(), host_room, approver.clone())
+            .expect("bind");
+        let addr = server.local_addr().expect("addr");
+
+        let (host, agent) = tokio::join!(
+            server.accept(),
+            AgentSession::connect(addr, room.clone(), "Laptop-Test", "windows")
+        );
+        let host = host.expect("first host");
+        let agent = agent.expect("first agent");
+        assert!(!host.is_resumed());
+        assert!(!agent.is_resumed());
+        let token = agent.resume_token().expect("token").to_owned();
+        assert_eq!(approver.calls.load(Ordering::SeqCst), 1);
+        host.close();
+        agent.close();
+
+        let (host, agent) = tokio::join!(
+            server.accept(),
+            AgentSession::connect_with_resume(
+                addr,
+                room,
+                "Laptop-Test",
+                "windows",
+                Some(token.clone())
+            )
+        );
+        let host = host.expect("resumed host");
+        let agent = agent.expect("resumed agent");
+        assert!(host.is_resumed());
+        assert!(agent.is_resumed());
+        assert_eq!(agent.resume_token(), Some(token.as_str()));
+        assert_eq!(
+            approver.calls.load(Ordering::SeqCst),
+            1,
+            "resume must not call the approver"
+        );
+        host.close();
         server.close();
     }
 

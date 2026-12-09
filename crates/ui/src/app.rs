@@ -171,6 +171,7 @@ pub struct DuoCastApp {
     pub pending_pair: Option<PendingPair>,
     pub host_listen_addr: Option<String>,
     pub host_started_at: Instant,
+    pub host_trusted_peer: bool,
     pub host_rtt_ms: Option<u32>,
     pub host_peer_stats: Option<(u32, f32)>,
     pub remote_frame_size: Option<(u32, u32)>,
@@ -263,6 +264,7 @@ impl DuoCastApp {
             pending_pair: None,
             host_listen_addr: None,
             host_started_at: Instant::now(),
+            host_trusted_peer: false,
             host_rtt_ms: None,
             host_peer_stats: None,
             remote_frame_size: None,
@@ -517,6 +519,7 @@ impl DuoCastApp {
                 self.pending_pair = None;
                 self.host_listen_addr = None;
                 self.host_started_at = Instant::now();
+                self.host_trusted_peer = false;
                 self.host_rtt_ms = None;
                 self.host_peer_stats = None;
                 self.link_status = "Menunggu Agent…".to_owned();
@@ -535,6 +538,7 @@ impl DuoCastApp {
         self.host_link = None;
         self.pending_pair = None;
         self.host_listen_addr = None;
+        self.host_trusted_peer = false;
         self.host_rtt_ms = None;
         self.host_peer_stats = None;
         self.remote_frame_size = None;
@@ -634,6 +638,7 @@ impl DuoCastApp {
 
     fn sync_links(&mut self) {
         if self.host_link.is_some()
+            && !self.host_trusted_peer
             && self.host_started_at.elapsed() >= duocast_session::PAIRING_TTL
         {
             self.stop_host_pairing();
@@ -696,10 +701,23 @@ impl DuoCastApp {
                         self.approve_pair(true);
                     }
                 }
-                HostEvent::Ready { device, sas } => {
-                    self.link_status = format!("{device} tersambung · SAS {sas}");
+                HostEvent::Ready {
+                    device,
+                    sas,
+                    resumed,
+                } => {
+                    self.host_trusted_peer = true;
+                    self.link_status = if resumed {
+                        format!("{device} tersambung ulang · SAS {sas}")
+                    } else {
+                        format!("{device} tersambung · SAS {sas}")
+                    };
                     self.toast(
-                        format!("{device} tersambung. SAS {sas}."),
+                        if resumed {
+                            format!("{device} tersambung ulang (trusted).")
+                        } else {
+                            format!("{device} tersambung. SAS {sas}.")
+                        },
                         ToastKind::Success,
                     );
                 }
@@ -754,11 +772,23 @@ impl DuoCastApp {
         let mut drop_agent_link = false;
         for event in agent_events {
             match event {
-                AgentEvent::Connected { sas, remote } => {
+                AgentEvent::Connected {
+                    sas,
+                    remote,
+                    resumed,
+                } => {
                     self.agent_link_sas = Some(sas.clone());
-                    self.link_status = format!("Tersambung ke {remote} · SAS {sas}");
+                    self.link_status = if resumed {
+                        format!("Tersambung ulang ke {remote} · SAS {sas}")
+                    } else {
+                        format!("Tersambung ke {remote} · SAS {sas}")
+                    };
                     self.toast(
-                        format!("Tersambung ke Host. SAS {sas}."),
+                        if resumed {
+                            "Tersambung ulang ke Host (trusted).".to_owned()
+                        } else {
+                            format!("Tersambung ke Host. SAS {sas}.")
+                        },
                         ToastKind::Success,
                     );
                 }

@@ -37,7 +37,7 @@ Aturan:
 - Approval Host adalah gerbang utama; `pairCode` hanya untuk menemukan room.
 - Salah kode 5× / 10 menit → blokir IP sementara.
 - Kode kedaluwarsa setelah 10 menit atau setelah paired.
-- Device yang pernah disetujui bisa "trusted" untuk reconnect; tetap butuh room code baru.
+- Device yang pernah disetujui bisa "trusted" untuk reconnect tanpa dialog selama Host masih hidup; kode baru/Host restart membatalkan token.
 - Jangan pernah menerima capture tanpa indikator di Agent.
 
 ### Status implementasi Phase 4 (core)
@@ -48,7 +48,7 @@ Aturan:
 - `--transport-test` membuktikan Host + Agent di satu mesin: SAS sama, 4 KiB frame terenkripsi diterima utuh, ping kontrol terenkripsi, sekitar 4 ms di loopback.
 - mDNS sudah jalan: Host mengiklankan `_duocast._udp.local.` (room/proto/host, tanpa pair code), Agent browse dan memilih alamat di subnet yang sama.
 - Kode pairing berlaku 10 menit; 5 percobaan salah per IP dalam 10 menit memblokir IP itu selama 10 menit. UI Host menampilkan countdown dan tombol “Kode baru”. Block list masih in-memory dan hilang saat Host restart.
-- Keyframe request sudah jalan: Host meminta saat sesi mulai/decode error, Agent memaksa IDR lewat OpenH264. RTT dan statistik peer sudah jalan: Host ping 1 detik sekali, Agent membalas `Pong` dan mengirim `Stats` berisi bitrate/fps; UI Host menampilkan RTT/Mbps/fps dan UI Agent menampilkan RTT. Adaptive bitrate dan relay belum. Encode H.264 masih software (OpenH264), belum NVENC/QSV/Media Foundation. Trusted-session resume dan TLS pinning belum.
+- Keyframe request sudah jalan: Host meminta saat sesi mulai/decode error, Agent memaksa IDR lewat OpenH264. RTT dan statistik peer sudah jalan: Host ping 1 detik sekali, Agent membalas `Pong` dan mengirim `Stats` berisi bitrate/fps; UI Host menampilkan RTT/Mbps/fps dan UI Agent menampilkan RTT. Trusted-session resume sudah jalan: token 32 byte dikirim saat approval, Agent menyimpannya di memori dan memakainya saat reconnect; token yang cocok melewati dialog approval dan masa berlaku kode, tetapi hilang saat Host restart. Adaptive bitrate dan relay belum. Encode H.264 masih software (OpenH264), belum NVENC/QSV/Media Foundation. TLS pinning belum.
 - Sertifikat TLS masih self-signed dan diterima Agent; autentikasi sesi saat ini bertumpu pada SAS X25519. Pinning certificate adalah hardening berikutnya.
 
 ## QUIC configuration

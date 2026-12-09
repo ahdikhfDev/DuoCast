@@ -360,6 +360,7 @@ fn headless_report(
         platform: std::env::consts::OS.into(),
         pubkey: "test".into(),
         pair_code: "123456".into(),
+        resume_token: None,
     };
     let encoded = encode_frame(&hello)?;
     let decoded = decode_frame(&encoded)?;
