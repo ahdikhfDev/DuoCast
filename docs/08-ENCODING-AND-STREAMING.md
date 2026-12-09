@@ -1,6 +1,6 @@
 # 08 — Encoding & Streaming Outputs
 
-> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture back from wgpu, pairs each frame with `MixClock` stereo audio, and fans out to up to three RTMP destinations plus one local recording. `--program-test` verified two simultaneous files at 1920x1080@30 with H.264 + AAC, 60 frames each and zero drops; UI Go Live recorded a 1920x1080@60 MKV. Real RTMP publishing and three remote destinations remain untested because no stream key/server was available.
+> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture back from wgpu, pairs each frame with `MixClock` stereo audio, and fans out to up to three RTMP destinations plus one local recording. `--program-test` verified two simultaneous files at 1920x1080@30 with H.264 + AAC, 60 frames each and zero drops; `--rtmp-test` published 60 frames over real RTMP to an FFmpeg listener; UI Go Live recorded a 1920x1080@60 MKV. External platform auth and three simultaneous remote destinations remain untested.
 
 ## Goal
 
@@ -32,6 +32,7 @@ audio_mix (48kHz stereo)
 - Network failures retry with 1/2/4/8/15 s backoff and stop after 5 attempts; missing FFmpeg, no hardware encoder, and local recording failures are fatal (a recording retry would overwrite the file).
 - Recording container follows the extension: `.mkv` (matroska), `.mp4` (mp4 + faststart), otherwise FLV. RTMP always uses FLV.
 - Go Live reads destinations and stream keys from SQLite + the OS keychain; the URL is `rtmp_url + "/" + key`. A missing key is reported and that destination is skipped.
+- `--rtmp-test` proves the network mux path without a platform key: it starts an FFmpeg RTMP listener on loopback, publishes the composed program, and verifies the received FLV. On 2026-12-09 it received 60 H.264 frames + AAC 48 kHz stereo (153,972 bytes) with zero dropped frames.
 
 ## Encoder selection
 

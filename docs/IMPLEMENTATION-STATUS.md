@@ -297,7 +297,7 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | DoD item | Status | Evidence |
 |---|---|---|
 | Hardware H.264 encode | **Partial (output + UI)** | `duocast-output` runs FFmpeg as a sidecar and selects `h264_mf`/`h264_qsv`/`h264_nvenc` (no x264). `--program-test` read the 1920x1080 program texture back from wgpu, paired it with `MixClock` audio, and fanned out to two files: 60 frames each, H.264 + AAC, 153,454 bytes per file, 0 dropped. The Agent preview still uses OpenH264. |
-| RTMP publish | Partial (URL + retry only) | Go Live builds `rtmp_url + "/" + key` from SQLite/keychain destinations, starts one publisher per output, and retries network failures with 1-15 s backoff. No platform stream key or RTMP server was available, so a real publish is not verified. |
+| RTMP publish | **Partial (loopback proven)** | Go Live builds `rtmp_url + "/" + key` from SQLite/keychain destinations, starts one publisher per output, and retries network failures with 1-15 s backoff (5 attempts). `--rtmp-test` published 2 s to a real FFmpeg RTMP listener on `rtmp://127.0.0.1:19350/live/duocast`: 60 H.264 frames + AAC 48 kHz stereo, 153,972 bytes received, 0 dropped. An external platform auth test is still missing. |
 | Audio AAC + mux | **Done (file + UI)** | `Publisher::start_with_audio` feeds 48 kHz stereo f32 over a loopback TCP input; FFmpeg encodes AAC 160 kbps and muxes it with H.264. `--output-test` produces H.264 + AAC; `--program-test` produced 2 s of 48 kHz stereo AAC; UI Go Live recorded 54 video frames + 48 kHz stereo AAC. |
 | 3-output fan-out + status/reconnect | **Partial** | `LiveSession` owns one publisher per endpoint, a 2-frame queue that drops instead of growing latency, per-output status/restart counters, 1-15 s exponential reconnect capped at 5 attempts, and fatal handling for missing FFmpeg/hardware/recordings. Two simultaneous file outputs were proven; three RTMP targets were not. Each endpoint currently runs its own FFmpeg encoder, so this is frame-level fan-out, not yet one shared encode. |
 | Recording MKV/MP4 + disk checks | **Partial** | Container follows the extension: `.mkv` -> matroska, `.mp4` -> mp4 + faststart, `.flv` -> flv. UI Go Live wrote a 0.92 s 1920x1080@60 MKV (54 frames, AAC 48 kHz stereo, 75,521 bytes). Disk-space thresholds and crash recovery are not implemented. |
@@ -337,6 +337,14 @@ Observed on Windows 11 / Intel UHD 770 / Vulkan:
 
 The same command with `.mkv` and `.mp4` primary outputs also passed 30 frames with AAC 48 kHz stereo, proving container selection.
 
+RTMP publish over the real network stack (FFmpeg RTMP listener on loopback):
+
+```bash
+cargo run -p duocast -- --rtmp-test
+```
+
+Observed: `rtmp://127.0.0.1:19350/live/duocast`, 60 submitted frames, 0 dropped, one `h264_mf` output with 60 frames. The listener received an FLV with H.264 1920x1080 + AAC 48 kHz stereo, 153,972 bytes, verified by `ffprobe`. The listener's `Error during demuxing: I/O error` is the expected RTMP unpublish/EOF message.
+
 UI Go Live path (recording only, no external destination):
 
 ```bash
@@ -358,7 +366,7 @@ cargo run -p duocast -- --mode host --auto-live \
 | Hardware H.264 for the Agent preview | Output uses the FFmpeg `h264_mf` sidecar; the Agent preview still uses OpenH264 software | Phase 6 follow-up |
 | Relay forwarding across NAT | Skeleton only | Phase 7 |
 | Program output on macOS/Linux | The FFmpeg sidecar path exists but hardware selection was only verified on Windows | Phase 8 |
-| Real RTMP publish + 3 remote outputs | Local file fan-out, status and reconnect logic work; no stream key/server test yet | Phase 6 follow-up |
+| Real RTMP publish + 3 remote outputs | Loopback RTMP publish is proven; external platform auth/ingest and three simultaneous remote outputs are untested | Phase 6 follow-up |
 | Relay rooms / forwarding | Skeleton refuses to run; health-check only | Phase 7 |
 | Installers, signing, notarization, auto-update | Not started | Phase 9 |
 
@@ -391,7 +399,7 @@ The app labels these boundaries: **Go Live** now starts the encoder and shows pe
 ## Next — Phase 6 outputs
 
 1. Replace per-endpoint encoding with one H.264/AAC encode and a packet fan-out (FFmpeg `tee` or a linked encoder), keeping independent muxer status/reconnect.
-2. Run a real RTMP publish to one platform with a throwaway key and verify auth-failure handling.
+2. Publish to an external platform with a throwaway key, and add an end-to-end reconnect test (kill/restart the ingest) on top of the loopback `--rtmp-test`.
 3. Exercise three simultaneous outputs (3 RTMP or 2 RTMP + recording) and per-output reconnect/drop behavior.
 4. Add disk-space checks (<5 GB warn, <500 MB stop recording), crash-safe MP4/fragmented option, and session history in SQLite.
 5. Bundle or link an LGPL FFmpeg build; remove the PATH dependency.

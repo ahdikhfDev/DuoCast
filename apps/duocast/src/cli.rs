@@ -158,6 +158,22 @@ pub struct Cli {
     #[arg(long, value_name = "SECS", default_value_t = 2.0)]
     pub program_test_seconds: f64,
 
+    /// Phase 6 check: publish over real RTMP to a local FFmpeg listener.
+    #[arg(long)]
+    pub rtmp_test: bool,
+
+    /// Received file for --rtmp-test.
+    #[arg(long, value_name = "FLV", default_value = "./tmp/rtmp-test.flv")]
+    pub rtmp_test_save: PathBuf,
+
+    /// Loopback RTMP port for --rtmp-test.
+    #[arg(long, value_name = "PORT", default_value_t = 19350)]
+    pub rtmp_test_port: u16,
+
+    /// Seconds to publish for --rtmp-test.
+    #[arg(long, value_name = "SECS", default_value_t = 2.0)]
+    pub rtmp_test_seconds: f64,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,

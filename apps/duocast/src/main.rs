@@ -139,6 +139,19 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if cli.rtmp_test {
+        let report = rtmp_test(&cli)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("RTMP test gagal: stream loopback tidak valid");
+        }
+        return Ok(());
+    }
+
     if cli.audio_restart_test {
         let report = audio_restart_test()?;
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -689,30 +702,28 @@ fn output_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     }))
 }
 
-fn program_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
-    let seconds = cli.program_test_seconds.clamp(1.0, 10.0);
-    let settings = VideoSettings {
-        width: 1920,
-        height: 1080,
-        fps: 30,
-        bitrate_kbps: 6_000,
-    };
-    let primary = cli.program_test_save.clone();
-    if primary.exists() {
-        std::fs::remove_file(&primary)?;
-    }
-    let mut endpoints = vec![LiveEndpoint::recording("Utama", primary.clone())];
-    let fanout = if cli.program_test_fanout.as_os_str().is_empty() {
-        None
-    } else {
-        let path = cli.program_test_fanout.clone();
-        if path.exists() {
-            std::fs::remove_file(&path)?;
-        }
-        endpoints.push(LiveEndpoint::recording("Fan-out", path.clone()));
-        Some(path)
-    };
+struct ProgramRun {
+    adapter: String,
+    backend: String,
+    frames: u64,
+    submitted: u64,
+    dropped: u64,
+    readback_bytes: usize,
+    target: usize,
+    mixer_underruns: u64,
+    mixer_dropped_samples: u64,
+    mixer_drift_drops: u64,
+    mixer_drift_inserts: u64,
+    status: duocast_output::LiveStatus,
+}
 
+/// Render the composed program and feed it to a live session for `seconds`,
+/// mimicking the UI cadence: 10 ms mixer blocks and one video frame per tick.
+fn run_program(
+    endpoints: Vec<LiveEndpoint>,
+    settings: &VideoSettings,
+    seconds: f64,
+) -> anyhow::Result<ProgramRun> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
@@ -722,16 +733,17 @@ fn program_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     }))
     .map_err(|error| anyhow::anyhow!("wgpu adapter: {error}"))?;
     let adapter_info = adapter.get_info();
+    let canvas = CanvasSize::new(settings.width, settings.height);
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             .map_err(|error| anyhow::anyhow!("wgpu device: {error}"))?;
-    let mut compositor = Compositor::new(&device, &queue, CanvasSize::HD1080)
+    let mut compositor = Compositor::new(&device, &queue, canvas)
         .map_err(|error| anyhow::anyhow!("compositor: {error}"))?;
     let scene = Scene::from_preset(
         "program-test",
         "program-test",
         LayoutPreset::SideBySide,
-        CanvasSize::HD1080,
+        canvas,
     );
     compositor.render(&scene);
 
@@ -815,80 +827,95 @@ fn program_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     }
     let status = session.stop();
 
-    let mut files = Vec::new();
-    let mut all_ok = true;
-    let mut paths = vec![primary];
-    if let Some(path) = fanout {
-        paths.push(path);
-    }
-    for path in paths {
-        let probe = std::process::Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-count_frames",
-                "-show_entries",
-                "stream=codec_type,codec_name,width,height,nb_read_frames,sample_rate,channels,duration",
-                "-of",
-                "json",
-            ])
-            .arg(&path)
-            .output()?;
-        if !probe.status.success() {
-            anyhow::bail!(
-                "ffprobe gagal untuk {}: {}",
-                path.display(),
-                String::from_utf8_lossy(&probe.stderr).trim()
-            );
-        }
-        let report: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
-        let streams = report["streams"].as_array().cloned().unwrap_or_default();
-        let video = streams
-            .iter()
-            .find(|stream| stream["codec_type"] == "video")
-            .cloned()
-            .unwrap_or_default();
-        let audio = streams
-            .iter()
-            .find(|stream| stream["codec_type"] == "audio")
-            .cloned()
-            .unwrap_or_default();
-        let codec = video["codec_name"].as_str().unwrap_or("");
-        let audio_codec = audio["codec_name"].as_str().unwrap_or("");
-        let width = video["width"].as_u64().unwrap_or(0);
-        let height = video["height"].as_u64().unwrap_or(0);
-        let read_frames = video["nb_read_frames"]
-            .as_str()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
-        let audio_rate = audio["sample_rate"]
-            .as_str()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
-        let audio_channels = audio["channels"].as_u64().unwrap_or(0);
-        let file_ok = codec == "h264"
-            && audio_codec == "aac"
-            && width == u64::from(settings.width)
-            && height == u64::from(settings.height)
-            && read_frames >= frames.saturating_sub(5)
-            && audio_rate == u64::from(AUDIO_SAMPLE_RATE)
-            && audio_channels == 2;
-        all_ok &= file_ok;
-        files.push(serde_json::json!({
-            "ok": file_ok,
-            "file": path.display().to_string(),
-            "codec": codec,
-            "audio_codec": audio_codec,
-            "width": width,
-            "height": height,
-            "frames": read_frames,
-            "audio_rate": audio_rate,
-            "audio_channels": audio_channels,
-            "bytes": std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
-        }));
-    }
+    Ok(ProgramRun {
+        adapter: adapter_info.name,
+        backend: format!("{:?}", adapter_info.backend),
+        frames,
+        submitted,
+        dropped,
+        readback_bytes,
+        target,
+        mixer_underruns: clock.underruns(),
+        mixer_dropped_samples: clock.dropped_samples(),
+        mixer_drift_drops: clock.drift_drops(),
+        mixer_drift_inserts: clock.drift_inserts(),
+        status,
+    })
+}
 
-    let outputs: Vec<serde_json::Value> = status
+struct MediaProbe {
+    codec: String,
+    audio_codec: String,
+    width: u64,
+    height: u64,
+    frames: u64,
+    audio_rate: u64,
+    audio_channels: u64,
+    bytes: u64,
+}
+
+fn probe_media(path: &Path) -> anyhow::Result<MediaProbe> {
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-count_frames",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height,nb_read_frames,sample_rate,channels,duration",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()?;
+    if !probe.status.success() {
+        anyhow::bail!(
+            "ffprobe gagal untuk {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&probe.stderr).trim()
+        );
+    }
+    let report: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+    let streams = report["streams"].as_array().cloned().unwrap_or_default();
+    let video = streams
+        .iter()
+        .find(|stream| stream["codec_type"] == "video")
+        .cloned()
+        .unwrap_or_default();
+    let audio = streams
+        .iter()
+        .find(|stream| stream["codec_type"] == "audio")
+        .cloned()
+        .unwrap_or_default();
+    Ok(MediaProbe {
+        codec: video["codec_name"].as_str().unwrap_or("").to_owned(),
+        audio_codec: audio["codec_name"].as_str().unwrap_or("").to_owned(),
+        width: video["width"].as_u64().unwrap_or(0),
+        height: video["height"].as_u64().unwrap_or(0),
+        frames: video["nb_read_frames"]
+            .as_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0),
+        audio_rate: audio["sample_rate"]
+            .as_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0),
+        audio_channels: audio["channels"].as_u64().unwrap_or(0),
+        bytes: std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0),
+    })
+}
+
+fn probe_ok(probe: &MediaProbe, settings: &VideoSettings, frames: u64) -> bool {
+    probe.codec == "h264"
+        && probe.audio_codec == "aac"
+        && probe.width == u64::from(settings.width)
+        && probe.height == u64::from(settings.height)
+        && probe.frames >= frames.saturating_sub(5)
+        && probe.audio_rate == u64::from(AUDIO_SAMPLE_RATE)
+        && probe.audio_channels == 2
+}
+
+fn outputs_json(status: &duocast_output::LiveStatus) -> Vec<serde_json::Value> {
+    status
         .outputs
         .iter()
         .map(|output| {
@@ -902,31 +929,180 @@ fn program_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
                 "last_error": output.last_error,
             })
         })
-        .collect();
-    let frames_ok = submitted == frames && dropped == 0 && status.frames_dropped == 0;
-    let audio_ok = status.audio_samples == frames * target as u64;
+        .collect()
+}
+
+fn program_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    let seconds = cli.program_test_seconds.clamp(1.0, 10.0);
+    let settings = VideoSettings {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        bitrate_kbps: 6_000,
+    };
+    let primary = cli.program_test_save.clone();
+    if primary.exists() {
+        std::fs::remove_file(&primary)?;
+    }
+    let mut endpoints = vec![LiveEndpoint::recording("Utama", primary.clone())];
+    let fanout = if cli.program_test_fanout.as_os_str().is_empty() {
+        None
+    } else {
+        let path = cli.program_test_fanout.clone();
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        endpoints.push(LiveEndpoint::recording("Fan-out", path.clone()));
+        Some(path)
+    };
+    let run = run_program(endpoints, &settings, seconds)?;
+
+    let mut files = Vec::new();
+    let mut all_ok = true;
+    let mut paths = vec![primary];
+    if let Some(path) = fanout {
+        paths.push(path);
+    }
+    for path in paths {
+        let probe = probe_media(&path)?;
+        let file_ok = probe_ok(&probe, &settings, run.frames);
+        all_ok &= file_ok;
+        files.push(serde_json::json!({
+            "ok": file_ok,
+            "file": path.display().to_string(),
+            "codec": probe.codec,
+            "audio_codec": probe.audio_codec,
+            "width": probe.width,
+            "height": probe.height,
+            "frames": probe.frames,
+            "audio_rate": probe.audio_rate,
+            "audio_channels": probe.audio_channels,
+            "bytes": probe.bytes,
+        }));
+    }
+
+    let frames_ok =
+        run.submitted == run.frames && run.dropped == 0 && run.status.frames_dropped == 0;
+    let audio_ok = run.status.audio_samples == run.frames * run.target as u64;
 
     Ok(serde_json::json!({
         "ok": all_ok && frames_ok && audio_ok
-            && status.outputs.iter().all(|output| !output.fatal && output.frames >= frames),
-        "adapter": adapter_info.name,
-        "backend": format!("{:?}", adapter_info.backend),
+            && run.status.outputs.iter().all(|output| !output.fatal && output.frames >= run.frames),
+        "adapter": run.adapter,
+        "backend": run.backend,
         "seconds": seconds,
-        "frames": frames,
-        "submitted": submitted,
-        "dropped": dropped,
-        "queue_dropped": status.frames_dropped,
-        "audio_samples": status.audio_samples,
+        "frames": run.frames,
+        "submitted": run.submitted,
+        "dropped": run.dropped,
+        "queue_dropped": run.status.frames_dropped,
+        "audio_samples": run.status.audio_samples,
         "audio_ok": audio_ok,
-        "readback_bytes": readback_bytes,
+        "readback_bytes": run.readback_bytes,
         "mixer": {
-            "underruns": clock.underruns(),
-            "dropped_samples": clock.dropped_samples(),
-            "drift_drops": clock.drift_drops(),
-            "drift_inserts": clock.drift_inserts(),
+            "underruns": run.mixer_underruns,
+            "dropped_samples": run.mixer_dropped_samples,
+            "drift_drops": run.mixer_drift_drops,
+            "drift_inserts": run.mixer_drift_inserts,
         },
-        "outputs": outputs,
+        "outputs": outputs_json(&run.status),
         "files": files,
+    }))
+}
+
+/// Publish over real RTMP to an FFmpeg listener on loopback, then verify the
+/// received FLV. This exercises the network mux path without a platform key.
+fn rtmp_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    let seconds = cli.rtmp_test_seconds.clamp(1.0, 10.0);
+    let path = cli.rtmp_test_save.clone();
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    let settings = VideoSettings {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        bitrate_kbps: 6_000,
+    };
+    let url = format!("rtmp://127.0.0.1:{}/live/duocast", cli.rtmp_test_port);
+    let ffmpeg = std::env::var_os("DUOCAST_FFMPEG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"));
+    let mut server = std::process::Command::new(&ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-listen",
+            "1",
+            "-i",
+            &url,
+            "-c",
+            "copy",
+            "-y",
+        ])
+        .arg(&path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| anyhow::anyhow!("RTMP listener gagal start: {error}"))?;
+    // Give the listener time to bind before the publisher connects.
+    std::thread::sleep(Duration::from_millis(1_000));
+    let run = run_program(
+        vec![LiveEndpoint::rtmp("RTMP loopback", url.clone())],
+        &settings,
+        seconds,
+    )?;
+
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    let mut server_exited = false;
+    while Instant::now() < wait_deadline {
+        if server.try_wait()?.is_some() {
+            server_exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !server_exited {
+        let _ = server.kill();
+        let _ = server.wait();
+    }
+    let mut listener_log = String::new();
+    if let Some(mut stderr) = server.stderr.take() {
+        use std::io::Read;
+        let _ = stderr.read_to_string(&mut listener_log);
+    }
+
+    let probe = probe_media(&path)?;
+    let file_ok = probe_ok(&probe, &settings, run.frames);
+
+    Ok(serde_json::json!({
+        "ok": file_ok
+            && run.submitted == run.frames
+            && run.dropped == 0
+            && run.status.outputs.iter().all(|output| !output.fatal && output.frames >= run.frames),
+        "url": url,
+        "adapter": run.adapter,
+        "backend": run.backend,
+        "seconds": seconds,
+        "frames": run.frames,
+        "submitted": run.submitted,
+        "dropped": run.dropped,
+        "listener_exited": server_exited,
+        "listener_log": listener_log.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>(),
+        "outputs": outputs_json(&run.status),
+        "file": {
+            "path": path.display().to_string(),
+            "ok": file_ok,
+            "codec": probe.codec,
+            "audio_codec": probe.audio_codec,
+            "width": probe.width,
+            "height": probe.height,
+            "frames": probe.frames,
+            "audio_rate": probe.audio_rate,
+            "audio_channels": probe.audio_channels,
+            "bytes": probe.bytes,
+        },
     }))
 }
 
