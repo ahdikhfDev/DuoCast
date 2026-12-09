@@ -2167,13 +2167,14 @@ impl eframe::App for DuoCastApp {
             && self.live.is_some()
             && self.screenshot.is_none()
         {
-            // Do not kill an active stream from the window X. The user must
-            // press Stop; the window minimizes to the taskbar instead.
+            // Hiding or minimizing the window throttles the UI render loop,
+            // which would stall the program frames. Keep the window visible and
+            // require Stop before closing; a tray/background pipeline is future
+            // work.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             self.toast(
-                "Go Live tetap berjalan. Tekan Stop untuk menghentikan; tutup lagi setelahnya.",
-                ToastKind::Info,
+                "Go Live masih berjalan. Tekan Stop dulu sebelum menutup jendela.",
+                ToastKind::Warning,
             );
         }
         self.tick(&ctx);

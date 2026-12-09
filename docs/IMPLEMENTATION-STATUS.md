@@ -391,7 +391,7 @@ cargo run -p duocast -- --mode host --auto-live \
   --screenshot-frames 150 --data-dir ./tmp/live-shot
 ```
 
-[host-live-output.png](screenshots/host-live-output.png) shows `LIVE 00:01 · 1/1`, the per-output `Rekaman · h264_mf · 52 frame` row and the Stop button. The finalized MKV was 1920x1080 H.264 + AAC 48 kHz stereo, 54 frames in 0.92 s (60 fps), 75,521 bytes. The screenshot/dev close finalized the recording and wrote a `sessions` row (`avg_fps` 39.5, target 6000 kbps, 0 dropped, 0 output errors); a normal window close while live now minimizes to the taskbar instead of stopping.
+[host-live-output.png](screenshots/host-live-output.png) shows `LIVE 00:01 · 1/1`, the per-output `Rekaman · h264_mf · 52 frame` row and the Stop button. The finalized MKV was 1920x1080 H.264 + AAC 48 kHz stereo, 54 frames in 0.92 s (60 fps), 75,521 bytes. The screenshot/dev close finalized the recording and wrote a `sessions` row (`avg_fps` 39.5, target 6000 kbps, 0 dropped, 0 output errors); a normal window close while live is refused until Stop because hiding/minimizing would throttle the render loop.
 
 ## What is deliberately not done
 
@@ -405,6 +405,7 @@ cargo run -p duocast -- --mode host --auto-live \
 | Relay forwarding across NAT | Skeleton only | Phase 7 |
 | Program output on macOS/Linux | The FFmpeg sidecar path exists but hardware selection was only verified on Windows | Phase 8 |
 | Real RTMP publish + 3 remote outputs | Three loopback RTMP outputs and a dead-slave test are proven; external platform auth/ingest is untested | Phase 6 follow-up |
+| System tray / background streaming | Not implemented; hiding or minimizing the window throttles the render loop and would slow the stream | Phase 6 follow-up |
 | Relay rooms / forwarding | Skeleton refuses to run; health-check only | Phase 7 |
 | Installers, signing, notarization, auto-update | Not started | Phase 9 |
 
@@ -433,13 +434,13 @@ The app labels these boundaries: **Go Live** now starts the encoder and shows pe
 19. **FFmpeg is a sidecar dependency** — the output pipeline needs an external FFmpeg with `h264_mf`/`h264_qsv`/`h264_nvenc`. This lab used `C:\Users\ahdik\.local\bin\ffmpeg.exe`; a shipped build must bundle an LGPL build with notices/source offer or link FFmpeg/Media Foundation. No GPL x264 is selected.
 20. **Program readback is asynchronous but still on the UI thread** — one copy/map is in flight; the UI polls with `PollType::Poll` and submits the frame on a later tick, so it no longer calls `device.poll(wait)` for every live frame. Audio is captured when the copy is submitted, keeping the pair aligned. The UI run recorded 51 frames in 0.87 s (~59 fps effective). A dedicated readback thread/fence is still a possible optimization for slower GPUs. The audio path uses a loopback TCP input to FFmpeg (f32le → AAC). Free-space checks use `GetDiskFreeSpaceExW` on Windows; other platforms skip the guard.
 21. **Shared tee mode trades per-output recovery for one encode** - with 2-4 endpoints, one FFmpeg process encodes once and tee muxes the packets; three file outputs were byte-identical and RTMP + recording worked. A failed RTMP slave is detected from the tee log and gets a recovery publisher (a second encoder only for that output), so the healthy outputs keep the shared encode; `--recovery-test` proved a killed listener reconnects. A recording slave is never retried. External platform auth and three remote RTMP targets outside loopback remain unverified.
-22. **Close while live minimizes to the taskbar, not a tray** - the X is cancelled while Go Live is active so the stream keeps running; the user restores the window and presses Stop. A system-tray icon/background mode is not implemented. The connection test only proves TCP reachability; it does not negotiate TLS or validate the stream key.
+22. **Close while live is refused** - hiding or minimizing the window throttles eframe's render loop, which turns the stream into slow motion; the app therefore cancels the close and keeps the window visible until Stop. A system-tray/background pipeline that does not depend on window repaints is not implemented. The connection test only proves TCP reachability; it does not negotiate TLS or validate the stream key.
 
 ## Next — Phase 6 outputs
 
 1. Replace the recovery publisher's second encode with encoded-packet fan-out (one encode even while a slave recovers), and add segment-based retry for recordings.
 2. Publish to an external platform with a throwaway key and verify 401/403 handling; loopback already covers three concurrent outputs and a killed/restarted listener.
-3. Add a system-tray icon (close currently minimizes to the taskbar) and a clean runtime stop for only the recording slave.
+3. Move the live pipeline to a background thread so close-to-tray/background streaming keeps full frame rate (hiding/minimizing currently throttles the UI render loop), and add a clean runtime stop for only the recording slave.
 4. Bundle or link an LGPL FFmpeg build; remove the PATH dependency.
 5. Measure async readback on slower GPUs and consider a dedicated readback thread/fence; the UI path no longer blocks per frame.
 6. Hardware H.264 for the Agent preview remains separate (OpenH264 software today).
