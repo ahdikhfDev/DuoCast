@@ -88,6 +88,8 @@ audio_mix (48kHz stereo)
 - Rekaman bisa dimulai sebelum live dan berlanjut saat live; satu file per sesi.
 - Jika encoder gagal, rekaman ikut berhenti.
 
+Implemented on 2026-12-09: container follows `.mkv`/`.mp4`/`.flv`; the file name is `duocast-<unix>.{mkv,mp4}` in the configured folder; Windows free space is checked (<5 GB warns, <500 MB skips recording but keeps streaming); Stop or window close finalizes the file and writes a `sessions` row. Fragmented MP4 and a history screen are still pending.
+
 ## Reconnect and error mapping
 
 | Error | Aksi |

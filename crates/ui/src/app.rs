@@ -183,6 +183,7 @@ pub struct DuoCastApp {
     pub live_audio: Vec<f32>,
     pub live_dropped_audio_frames: u64,
     pub live_last_frame_at: Instant,
+    pub live_session_id: Option<i64>,
     pub host_link: Option<HostLink>,
     pub agent_link: Option<AgentLink>,
     pub discovery: Option<Discovery>,
@@ -293,6 +294,7 @@ impl DuoCastApp {
             live_audio: Vec::new(),
             live_dropped_audio_frames: 0,
             live_last_frame_at: Instant::now(),
+            live_session_id: None,
             host_link: None,
             agent_link: None,
             discovery: None,
@@ -1512,17 +1514,31 @@ impl DuoCastApp {
                 );
                 return;
             }
-            let extension = match self.config.recording.format {
-                duocast_core::config::RecordingFormat::Mkv => "mkv",
-                duocast_core::config::RecordingFormat::Mp4 => "mp4",
-            };
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0);
-            let path = directory.join(format!("duocast-{stamp}.{extension}"));
-            notes.push(format!("rekaman {}", path.display()));
-            endpoints.push(LiveEndpoint::recording("Rekaman", path));
+            let mut allowed = true;
+            if let Some(free) = free_disk_bytes(&directory) {
+                let gib = free as f64 / (1024.0 * 1024.0 * 1024.0);
+                if free < 500 * 1024 * 1024 {
+                    notes.push(format!(
+                        "rekaman dilewati: sisa disk {gib:.2} GB (minimum 500 MB)"
+                    ));
+                    allowed = false;
+                } else if free < 5 * 1024 * 1024 * 1024 {
+                    notes.push(format!("sisa disk {gib:.1} GB"));
+                }
+            }
+            if allowed {
+                let extension = match self.config.recording.format {
+                    duocast_core::config::RecordingFormat::Mkv => "mkv",
+                    duocast_core::config::RecordingFormat::Mp4 => "mp4",
+                };
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                let path = directory.join(format!("duocast-{stamp}.{extension}"));
+                notes.push(format!("rekaman {}", path.display()));
+                endpoints.push(LiveEndpoint::recording("Rekaman", path));
+            }
         }
 
         if endpoints.is_empty() {
@@ -1546,6 +1562,12 @@ impl DuoCastApp {
                 self.live_audio.clear();
                 self.live_dropped_audio_frames = 0;
                 self.live_last_frame_at = Instant::now();
+                if let Some(db) = self.db.as_mut() {
+                    match db.start_session("default") {
+                        Ok(id) => self.live_session_id = Some(id),
+                        Err(error) => tracing::warn!(%error, "session history unavailable"),
+                    }
+                }
                 let count = self.live_status.outputs.len();
                 let mut message = format!("Go Live: {count} output memakai program yang sama.");
                 if !self.capture_active() {
@@ -1563,12 +1585,45 @@ impl DuoCastApp {
     }
 
     fn stop_live(&mut self) {
-        if let Some(session) = self.live.take() {
-            self.live_status = session.stop();
-            self.live_audio.clear();
-            self.live_dropped_audio_frames = 0;
-            self.toast("Go Live dihentikan.", ToastKind::Info);
+        let Some(session) = self.live.take() else {
+            return;
+        };
+        let status = session.stop();
+        let bitrate = self.config.canvas.bitrate_kbps;
+        let dropped = status.frames_dropped + self.live_dropped_audio_frames;
+        if let Some(id) = self.live_session_id.take()
+            && let Some(db) = self.db.as_mut()
+        {
+            let elapsed = status.elapsed();
+            let duration = elapsed.as_secs() as i64;
+            let avg_fps = if elapsed.as_secs_f64() > 0.0 {
+                status.frames_submitted as f32 / elapsed.as_secs_f64() as f32
+            } else {
+                0.0
+            };
+            let errors = status
+                .outputs
+                .iter()
+                .filter(|output| output.last_error.is_some())
+                .count() as u32;
+            if let Err(error) = db.finish_session(id, duration, avg_fps, bitrate, dropped, errors) {
+                tracing::warn!(%error, "session history update failed");
+            }
+            for output in &status.outputs {
+                if let Some(error) = &output.last_error {
+                    let _ = db.log_event(
+                        id,
+                        "error",
+                        "OUTPUT_ERROR",
+                        &format!("{}: {error}", output.label),
+                    );
+                }
+            }
         }
+        self.live_status = status;
+        self.live_audio.clear();
+        self.live_dropped_audio_frames = 0;
+        self.toast("Go Live dihentikan.", ToastKind::Info);
     }
 
     fn poll_live_status(&mut self) {
@@ -1927,6 +1982,14 @@ impl DuoCastApp {
     }
 }
 
+impl Drop for DuoCastApp {
+    fn drop(&mut self) {
+        // Finalize an active recording and persist the session summary when the
+        // window closes while Go Live is running.
+        self.stop_live();
+    }
+}
+
 impl eframe::App for DuoCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -2035,6 +2098,43 @@ impl eframe::App for DuoCastApp {
 
 pub fn default_agent_code() -> String {
     format_pair_code(&new_pair_code())
+}
+
+/// Free bytes on the volume that contains `path`.
+#[cfg(windows)]
+fn free_disk_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_bytes_available: *mut u64,
+            total_bytes: *mut u64,
+            total_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` is NUL-terminated and the output pointer is valid.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn free_disk_bytes(_path: &std::path::Path) -> Option<u64> {
+    None
 }
 
 fn resolve_monitor(monitors: &[MonitorInfo], selected_name: Option<&str>) -> Option<usize> {
