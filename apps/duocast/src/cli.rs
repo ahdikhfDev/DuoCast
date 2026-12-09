@@ -182,6 +182,18 @@ pub struct Cli {
     #[arg(long, value_name = "SECS", default_value_t = 2.0)]
     pub rtmp_test_seconds: f64,
 
+    /// Phase 6 check: one encode to three loopback RTMP listeners.
+    #[arg(long)]
+    pub rtmp_fanout_test: bool,
+
+    /// Directory for files received by --rtmp-fanout-test.
+    #[arg(long, value_name = "DIR", default_value = "./tmp/rtmp-fanout")]
+    pub rtmp_fanout_dir: PathBuf,
+
+    /// Seconds to publish for --rtmp-fanout-test.
+    #[arg(long, value_name = "SECS", default_value_t = 2.0)]
+    pub rtmp_fanout_seconds: f64,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,

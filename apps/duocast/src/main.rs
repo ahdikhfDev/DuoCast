@@ -152,6 +152,19 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if cli.rtmp_fanout_test {
+        let report = rtmp_fanout_test(&cli)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("RTMP fan-out test gagal: tiga listener tidak menerima stream");
+        }
+        return Ok(());
+    }
+
     if cli.audio_restart_test {
         let report = audio_restart_test()?;
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1166,6 +1179,136 @@ fn rtmp_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
             "audio_channels": probe.audio_channels,
             "bytes": probe.bytes,
         },
+    }))
+}
+
+fn spawn_rtmp_listener(
+    ffmpeg: &Path,
+    url: &str,
+    path: &Path,
+) -> anyhow::Result<std::process::Child> {
+    std::process::Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-listen",
+            "1",
+            "-i",
+            url,
+            "-c",
+            "copy",
+            "-y",
+        ])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| anyhow::anyhow!("RTMP listener gagal start: {error}"))
+}
+
+fn wait_rtmp_listener(server: &mut std::process::Child, timeout: Duration) -> (bool, Vec<String>) {
+    let deadline = Instant::now() + timeout;
+    let mut exited = false;
+    while Instant::now() < deadline {
+        match server.try_wait() {
+            Ok(Some(_)) => {
+                exited = true;
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    if !exited {
+        let _ = server.kill();
+        let _ = server.wait();
+    }
+    let mut log = String::new();
+    if let Some(mut stderr) = server.stderr.take() {
+        use std::io::Read;
+        let _ = stderr.read_to_string(&mut log);
+    }
+    let lines = log
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (exited, lines)
+}
+
+/// One shared encode to three real RTMP listeners; proves the Phase 6
+/// three-output requirement without a platform key.
+fn rtmp_fanout_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    let seconds = cli.rtmp_fanout_seconds.clamp(1.0, 10.0);
+    let directory = cli.rtmp_fanout_dir.clone();
+    std::fs::create_dir_all(&directory)?;
+    let settings = VideoSettings {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        bitrate_kbps: 6_000,
+    };
+    let ffmpeg = std::env::var_os("DUOCAST_FFMPEG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"));
+    let mut listeners = Vec::new();
+    let mut endpoints = Vec::new();
+    for index in 0..3u16 {
+        let port = 19_400 + index;
+        let url = format!("rtmp://127.0.0.1:{port}/live/fanout{index}");
+        let path = directory.join(format!("listener-{index}.flv"));
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        let server = spawn_rtmp_listener(&ffmpeg, &url, &path)?;
+        endpoints.push(LiveEndpoint::rtmp(
+            format!("RTMP {}", index + 1),
+            url.clone(),
+        ));
+        listeners.push((url, path, server));
+    }
+    std::thread::sleep(Duration::from_millis(1_000));
+    let run = run_program(endpoints, &settings, seconds)?;
+
+    let mut reports = Vec::new();
+    let mut all_ok = true;
+    for (url, path, mut server) in listeners {
+        let (exited, log) = wait_rtmp_listener(&mut server, Duration::from_secs(15));
+        let probe = probe_media(&path)?;
+        let ok = probe_ok(&probe, &settings, run.frames);
+        all_ok &= ok && exited;
+        reports.push(serde_json::json!({
+            "url": url,
+            "path": path.display().to_string(),
+            "ok": ok,
+            "exited": exited,
+            "codec": probe.codec,
+            "audio_codec": probe.audio_codec,
+            "width": probe.width,
+            "height": probe.height,
+            "frames": probe.frames,
+            "bytes": probe.bytes,
+            "log": log,
+        }));
+    }
+
+    Ok(serde_json::json!({
+        "ok": all_ok
+            && run.status.shared
+            && run.submitted == run.frames
+            && run.dropped == 0
+            && run.status.outputs.iter().all(|output| !output.fatal && output.frames >= run.frames),
+        "shared": run.status.shared,
+        "adapter": run.adapter,
+        "backend": run.backend,
+        "seconds": seconds,
+        "frames": run.frames,
+        "submitted": run.submitted,
+        "dropped": run.dropped,
+        "listeners": reports,
+        "outputs": outputs_json(&run.status),
     }))
 }
 

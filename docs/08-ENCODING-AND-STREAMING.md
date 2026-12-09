@@ -1,6 +1,6 @@
 # 08 — Encoding & Streaming Outputs
 
-> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture back from wgpu, pairs each frame with `MixClock` stereo audio, and uses one FFmpeg tee process for 2-4 endpoints, so the program is encoded once and the same packets reach every target. `--program-test` verified three byte-identical 1920x1080@30 files (60 frames each, zero drops); `--rtmp-test` published the same encode to a real RTMP listener plus a local MKV; UI Go Live recorded a 1920x1080@60 MKV. External platform auth and three simultaneous remote destinations remain untested.
+> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture back from wgpu, pairs each frame with `MixClock` stereo audio, and uses one FFmpeg tee process for 2-4 endpoints, so the program is encoded once and the same packets reach every target. `--program-test` verified three byte-identical 1920x1080@30 files (60 frames each, zero drops); `--rtmp-fanout-test` sent the same encode to three RTMP listeners (60 frames each); `--rtmp-test` published to RTMP plus a local MKV with a deliberately dead slave; UI Go Live recorded a 1920x1080@60 MKV. External platform auth remains untested.
 
 ## Goal
 
@@ -33,6 +33,7 @@ audio_mix (48kHz stereo)
 - Recording container follows the extension: `.mkv` (matroska), `.mp4` (mp4), otherwise FLV. RTMP always uses FLV. Tee-mode MP4 skips `faststart`.
 - Go Live reads destinations and stream keys from SQLite + the OS keychain; the URL is `rtmp_url + "/" + key`. A missing key is reported and that destination is skipped.
 - `--rtmp-test` proves the network mux path without a platform key: one shared encode goes to an FFmpeg RTMP listener, an intentionally dead RTMP slave, and a local MKV. On 2026-12-09 the good RTMP received 60 H.264 frames + AAC 48 kHz stereo (131,577 bytes), the recording had 60 frames (130,183 bytes), and the dead slave was flagged from the tee log while the other two kept running.
+- `--rtmp-fanout-test` starts three FFmpeg RTMP listeners on ports 19400-19402, publishes one shared encode to all three, and verifies each received 60 H.264 frames + AAC 48 kHz stereo (about 154,098 bytes). This is the Phase 6 three-output requirement over the real RTMP/FLV path.
 
 ## Encoder selection
 

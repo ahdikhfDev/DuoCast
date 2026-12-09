@@ -2,7 +2,7 @@
 
 **Baseline:** Phase 0-5 core complete (except clap/beep and physical audio swap); Phase 6 program output, fan-out and recording are wired (2026-12-09)
 **Build verified:** Windows 11 x86_64, Rust 1.100.1, GNU/MinGW local toolchain
-**Scope:** Windows screen/audio capture, GPU-composited program canvas, live preview and live meters, QUIC pairing/transport, mixer, and a hardware H.264/AAC output path with one-encode fan-out to file/RTMP targets and recording. External platform auth and three remote destinations are still untested.
+**Scope:** Windows screen/audio capture, GPU-composited program canvas, live preview and live meters, QUIC pairing/transport, mixer, and a hardware H.264/AAC output path with one-encode fan-out to three loopback RTMP listeners, three files, and recording. External platform auth is still untested.
 
 This report follows `16-IMPLEMENTATION-ROADMAP.md` and the Definition of Done in `17-ACCEPTANCE-CRITERIA.md`. It is deliberately conservative: a capability is listed as done only when there is a reproducible command or a captured window.
 
@@ -297,9 +297,9 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | DoD item | Status | Evidence |
 |---|---|---|
 | Hardware H.264 encode | **Partial (output + UI)** | `duocast-output` runs FFmpeg as a sidecar and selects `h264_mf`/`h264_qsv`/`h264_nvenc` (no x264). With more than one endpoint it uses one FFmpeg tee process, so the program is encoded once and the same packets are muxed to every target. `--program-test` produced three byte-identical files from one encode: 60 frames each, H.264 + AAC, 154,183 bytes, 0 dropped. The Agent preview still uses OpenH264. |
-| RTMP publish | **Partial (loopback proven)** | Go Live builds `rtmp_url + "/" + key` from SQLite/keychain destinations. `--rtmp-test` runs one shared encode to a real FFmpeg RTMP listener, a deliberately dead RTMP slave, and a local MKV: the dead slave was flagged while the good RTMP received 60 H.264 frames + AAC 48 kHz stereo (131,577 bytes) and the recording kept 60 frames (130,183 bytes), 0 dropped. An external platform auth test is still missing. |
+| RTMP publish | **Partial (loopback proven)** | Go Live builds `rtmp_url + "/" + key` from SQLite/keychain destinations. `--rtmp-test` runs one shared encode to a real FFmpeg RTMP listener, a deliberately dead RTMP slave, and a local MKV: the dead slave was flagged while the good RTMP and recording stayed live. `--rtmp-fanout-test` sent one encode to **three** RTMP listeners (ports 19400-19402): each received 60 H.264 frames + AAC 48 kHz stereo (about 154,098 bytes), 0 dropped. An external platform auth test is still missing. |
 | Audio AAC + mux | **Done (file + UI)** | `Publisher::start_with_audio` feeds 48 kHz stereo f32 over a loopback TCP input; FFmpeg encodes AAC 160 kbps and muxes it with H.264. `--output-test` produces H.264 + AAC; `--program-test` produced 2 s of 48 kHz stereo AAC; UI Go Live recorded 54 video frames + 48 kHz stereo AAC. In shared mode the same AAC packets go to all tee slaves. |
-| 3-output fan-out + status/reconnect | **Partial** | `LiveSession` uses FFmpeg tee for 2-4 endpoints: one H.264/AAC encode, RTMP slaves with `onfail=ignore`, 2-frame queue, per-output status rows, session-level reconnect with 1-15 s backoff (5 attempts). Three simultaneous files were byte-identical (60 frames each). A single endpoint keeps the independent publisher with per-output reconnect. Shared sessions that include a local recording do not retry automatically (a restart would truncate the file), and a single failed RTMP slave is not re-added without restarting Go Live. |
+| 3-output fan-out + status/reconnect | **Partial** | `LiveSession` uses FFmpeg tee for 2-4 endpoints: one H.264/AAC encode, RTMP slaves with `onfail=ignore`, 2-frame queue, per-output status rows, session-level reconnect with 1-15 s backoff (5 attempts). Verified with three byte-identical files and with three loopback RTMP listeners (60 frames each). A single endpoint keeps the independent publisher with per-output reconnect. Shared sessions that include a local recording do not retry automatically (a restart would truncate the file), and a rejected RTMP slave is flagged but only re-added when Go Live restarts. |
 | Recording MKV/MP4 + disk checks | **Partial** | Container follows the extension: `.mkv` -> matroska, `.mp4` -> mp4, `.flv` -> flv. UI Go Live wrote a 0.92 s 1920x1080@60 MKV (54 frames, AAC 48 kHz stereo, 75,521 bytes). Before recording, Windows free-space is checked: <5 GB adds a warning, <500 MB skips recording while streaming continues. Tee-mode MP4 skips faststart; crash recovery/fragmented MP4 is not implemented. |
 | Session stats/history | **Done (basic)** | Go Live calls `start_session` on success and `finish_session` on Stop or window close (Drop finalizes the recording). `avg_fps`, target bitrate, dropped frames and output errors are stored; each output error is logged as a `session_events` row. A UI history screen is not built yet. |
 
@@ -350,6 +350,14 @@ cargo run -p duocast -- --rtmp-test
 
 Observed: `rtmp://127.0.0.1:19350/live/duocast`, one shared `h264_mf` encode (`shared: true`), 60 submitted frames, 0 dropped. The good listener received an FLV with H.264 1920x1080 + AAC 48 kHz stereo (131,577 bytes); the MKV recorded from the same encode had 60 frames (130,183 bytes). A third, deliberately unreachable RTMP slave (`127.0.0.1:1`) was detected from the tee log and marked failed without stopping the other two outputs. The listener's `Error during demuxing: I/O error` is the expected RTMP unpublish/EOF message.
 
+Three RTMP outputs from one encode:
+
+```bash
+cargo run -p duocast -- --rtmp-fanout-test
+```
+
+Observed: `shared: true`, 60 submitted frames, 0 dropped. Three listeners on `127.0.0.1:19400-19402` each received 1920x1080 H.264 + AAC 48 kHz stereo, 60 frames, about 154,098 bytes, and exited normally; all three reports were `ok: true`. This is the Phase 6 three-output requirement exercised over the real RTMP/FLV network path, still without an external platform account.
+
 UI Go Live path (recording only, no external destination):
 
 ```bash
@@ -371,7 +379,7 @@ cargo run -p duocast -- --mode host --auto-live \
 | Hardware H.264 for the Agent preview | Output uses the FFmpeg `h264_mf` sidecar; the Agent preview still uses OpenH264 software | Phase 6 follow-up |
 | Relay forwarding across NAT | Skeleton only | Phase 7 |
 | Program output on macOS/Linux | The FFmpeg sidecar path exists but hardware selection was only verified on Windows | Phase 8 |
-| Real RTMP publish + 3 remote outputs | Loopback RTMP publish is proven; external platform auth/ingest and three simultaneous remote outputs are untested | Phase 6 follow-up |
+| Real RTMP publish + 3 remote outputs | Three loopback RTMP outputs and a dead-slave test are proven; external platform auth/ingest is untested | Phase 6 follow-up |
 | Relay rooms / forwarding | Skeleton refuses to run; health-check only | Phase 7 |
 | Installers, signing, notarization, auto-update | Not started | Phase 9 |
 
@@ -405,7 +413,7 @@ The app labels these boundaries: **Go Live** now starts the encoder and shows pe
 
 1. Add per-slave reconnect/status for the shared tee mode (re-add one failed RTMP output without truncating the recording), or move to encoded-packet fan-out with independent muxers.
 2. Publish to an external platform with a throwaway key, and add an end-to-end reconnect test (kill/restart the ingest) on top of the loopback `--rtmp-test`.
-3. Exercise three simultaneous remote RTMP outputs and per-output failure behavior.
+3. Publish to an external platform with a throwaway key and verify 401/403 handling; the three-listener loopback test already covers the concurrent outputs.
 4. Add a session-history screen and crash-safe fragmented MP4; extend free-space checks beyond Windows.
 5. Bundle or link an LGPL FFmpeg build; remove the PATH dependency.
 6. Move program readback off the UI thread (fence/double buffer) and measure 1080p60 CPU/GPU cost.
