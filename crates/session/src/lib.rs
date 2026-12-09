@@ -17,6 +17,7 @@ pub use discovery::{DiscoveredHost, Discovery};
 
 use duocast_core::ids::{new_pair_code, new_room_id};
 use duocast_protocol::VideoFlags;
+pub use duocast_transport::PAIRING_TTL;
 use duocast_transport::{
     AgentSession, HostRoom, HostServer, JoinRoom, PairRequest, PairingApprover, TransportError,
 };

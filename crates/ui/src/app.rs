@@ -170,6 +170,7 @@ pub struct DuoCastApp {
     pub discovering: bool,
     pub pending_pair: Option<PendingPair>,
     pub host_listen_addr: Option<String>,
+    pub host_started_at: Instant,
     pub remote_frame_size: Option<(u32, u32)>,
     pub remote_sequence: u64,
     pub link_status: String,
@@ -258,6 +259,7 @@ impl DuoCastApp {
             discovering: false,
             pending_pair: None,
             host_listen_addr: None,
+            host_started_at: Instant::now(),
             remote_frame_size: None,
             remote_sequence: 0,
             link_status: "Belum tersambung".to_owned(),
@@ -508,6 +510,7 @@ impl DuoCastApp {
                 self.host_link = Some(link);
                 self.pending_pair = None;
                 self.host_listen_addr = None;
+                self.host_started_at = Instant::now();
                 self.link_status = "Menunggu Agent…".to_owned();
                 self.toast(
                     "Pairing Host aktif. Bagikan kode ke laptop.",
@@ -618,6 +621,16 @@ impl DuoCastApp {
     }
 
     fn sync_links(&mut self) {
+        if self.host_link.is_some()
+            && self.host_started_at.elapsed() >= duocast_session::PAIRING_TTL
+        {
+            self.stop_host_pairing();
+            self.toast(
+                "Kode pairing kedaluwarsa. Mulai pairing lagi untuk kode baru.",
+                ToastKind::Warning,
+            );
+        }
+
         let discovered = self
             .discovery
             .as_ref()

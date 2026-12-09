@@ -409,6 +409,13 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                         if let Some(addr) = app.host_listen_addr.clone() {
                             ui.label(theme::muted(format!("UDP {addr}")));
                         }
+                        let remaining = duocast_session::PAIRING_TTL
+                            .saturating_sub(app.host_started_at.elapsed());
+                        ui.label(theme::muted(format!(
+                            "Kode berlaku {}:{:02}",
+                            remaining.as_secs() / 60,
+                            remaining.as_secs() % 60
+                        )));
                         ui.add_space(6.0);
                         if let Some(pair) = app.pending_pair.clone() {
                             ui.label(theme::body(format!("{} minta izin", pair.device)));
@@ -447,16 +454,29 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                             ui.label(theme::muted("Menunggu Agent menyambung…"));
                         }
                         ui.add_space(6.0);
-                        if ui
-                            .add(
-                                egui::Button::new(theme::small("Hentikan pairing"))
-                                    .fill(theme::PANEL_3)
-                                    .stroke(Stroke::new(1.0, theme::LINE)),
-                            )
-                            .clicked()
-                        {
-                            app.stop_host_pairing();
-                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(theme::small("Kode baru"))
+                                        .fill(theme::ACCENT_SOFT)
+                                        .stroke(Stroke::new(1.0, theme::ACCENT)),
+                                )
+                                .clicked()
+                            {
+                                app.stop_host_pairing();
+                                app.start_host_pairing();
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(theme::small("Hentikan pairing"))
+                                        .fill(theme::PANEL_3)
+                                        .stroke(Stroke::new(1.0, theme::LINE)),
+                                )
+                                .clicked()
+                            {
+                                app.stop_host_pairing();
+                            }
+                        });
                     } else {
                         ui.label(theme::body("Bagikan alamat IP + kode ke laptop."));
                         ui.add_space(2.0);

@@ -14,9 +14,10 @@
 //! session is authenticated end-to-end by the SAS derived from both X25519
 //! keys. Pinning the TLS certificate is a separate hardening step.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -33,6 +34,10 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 
 pub const DEFAULT_LAN_PORT: u16 = 47_800;
+pub const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
+pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10 * 60);
+pub const MAX_PAIR_ATTEMPTS: usize = 5;
+pub const PAIR_BLOCK_DURATION: Duration = Duration::from_secs(10 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_AAD: &[u8] = b"duocast/control/v1";
 const TLS_SERVER_NAME: &str = "duocast.local";
@@ -104,10 +109,18 @@ impl PairingApprover for AutoApprover {
     }
 }
 
+#[derive(Default)]
+struct AttemptState {
+    failures: Vec<Instant>,
+    blocked_until: Option<Instant>,
+}
+
 pub struct HostServer {
     endpoint: quinn::Endpoint,
     room: HostRoom,
     approver: Arc<dyn PairingApprover>,
+    expires_at: Instant,
+    attempts: Mutex<HashMap<IpAddr, AttemptState>>,
 }
 
 impl HostServer {
@@ -115,6 +128,16 @@ impl HostServer {
         addr: SocketAddr,
         room: HostRoom,
         approver: Arc<dyn PairingApprover>,
+    ) -> Result<Self, TransportError> {
+        Self::bind_with_ttl(addr, room, approver, PAIRING_TTL)
+    }
+
+    /// Test/embedding hook for a shorter room lifetime.
+    pub fn bind_with_ttl(
+        addr: SocketAddr,
+        room: HostRoom,
+        approver: Arc<dyn PairingApprover>,
+        ttl: Duration,
     ) -> Result<Self, TransportError> {
         let certified = rcgen::generate_simple_self_signed(vec![TLS_SERVER_NAME.to_owned()])
             .map_err(|error| TransportError::Tls(error.to_string()))?;
@@ -148,6 +171,8 @@ impl HostServer {
             endpoint,
             room,
             approver,
+            expires_at: Instant::now() + ttl,
+            attempts: Mutex::new(HashMap::new()),
         })
     }
 
@@ -167,6 +192,50 @@ impl HostServer {
 
     /// Accept one Agent connection, run the pairing handshake and return an
     /// encrypted session. Call repeatedly for serial reconnects.
+    fn is_blocked(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(state) = attempts.get_mut(&ip)
+            && let Some(until) = state.blocked_until
+        {
+            if now < until {
+                return true;
+            }
+            state.blocked_until = None;
+        }
+        false
+    }
+
+    fn record_failure(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let state = attempts.entry(ip).or_default();
+        state
+            .failures
+            .retain(|attempt| now.duration_since(*attempt) < RATE_LIMIT_WINDOW);
+        state.failures.push(now);
+        if state.failures.len() >= MAX_PAIR_ATTEMPTS {
+            state.blocked_until = Some(now + PAIR_BLOCK_DURATION);
+            state.failures.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_failures(&self, ip: IpAddr) {
+        self.attempts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&ip);
+    }
+
     pub async fn accept(&self) -> Result<HostSession, TransportError> {
         let Some(incoming) = self.endpoint.accept().await else {
             return Err(TransportError::Closed);
@@ -206,13 +275,42 @@ impl HostServer {
             )
             .await);
         }
+        let remote_ip = connection.remote_address().ip();
+        if Instant::now() >= self.expires_at {
+            return Err(reject(
+                &mut send,
+                "ROOM_EXPIRED",
+                "Kode pairing sudah kedaluwarsa; buat kode baru di Host.",
+            )
+            .await);
+        }
+        if self.is_blocked(remote_ip) {
+            return Err(reject(
+                &mut send,
+                "RATE_LIMITED",
+                "Terlalu banyak percobaan. Coba lagi dalam 10 menit.",
+            )
+            .await);
+        }
         if !room_id.is_empty() && room_id != self.room.room_id {
+            self.record_failure(remote_ip);
             return Err(reject(&mut send, "ROOM_NOT_FOUND", "room tidak cocok").await);
         }
         if pair_code != self.room.pair_code {
             warn!(room = %room_id, "wrong pairing code");
-            return Err(reject(&mut send, "UNAUTHORIZED", "kode pairing salah").await);
+            let blocked = self.record_failure(remote_ip);
+            return Err(if blocked {
+                reject(
+                    &mut send,
+                    "RATE_LIMITED",
+                    "Terlalu banyak percobaan. Coba lagi dalam 10 menit.",
+                )
+                .await
+            } else {
+                reject(&mut send, "UNAUTHORIZED", "kode pairing salah").await
+            });
         }
+        self.clear_failures(remote_ip);
         // A manual IP + code join has no room id yet; the Host supplies it in
         // HelloAck so both sides use the same HKDF salt.
         let effective_room = self.room.room_id.clone();
@@ -806,6 +904,78 @@ mod tests {
             .expect("bye timeout")
             .expect("bye");
         assert!(matches!(bye, ControlMessage::Bye { .. }));
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn room_expires_after_ttl() {
+        let (host_room, room) = room();
+        let server = HostServer::bind_with_ttl(
+            "127.0.0.1:0".parse().unwrap(),
+            host_room,
+            Arc::new(AutoApprover { approved: true }),
+            Duration::from_millis(50),
+        )
+        .expect("bind");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let addr = server.local_addr().expect("addr");
+        let (host_result, agent_result) = tokio::join!(
+            server.accept(),
+            AgentSession::connect(addr, room, "Laptop-Test", "windows")
+        );
+        assert!(matches!(
+            agent_result,
+            Err(TransportError::Rejected { ref code, .. }) if code == "ROOM_EXPIRED"
+        ));
+        assert!(matches!(
+            host_result,
+            Err(TransportError::Rejected { ref code, .. }) if code == "ROOM_EXPIRED"
+        ));
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn five_wrong_codes_block_the_ip() {
+        let (server, room) = server(true);
+        let addr = server.local_addr().expect("addr");
+        let mut wrong = room.clone();
+        wrong.pair_code = "000000".into();
+        for _ in 0..4 {
+            let (host_result, agent_result) = tokio::join!(
+                server.accept(),
+                AgentSession::connect(addr, wrong.clone(), "Laptop-Test", "windows")
+            );
+            assert!(matches!(
+                agent_result,
+                Err(TransportError::Rejected { ref code, .. }) if code == "UNAUTHORIZED"
+            ));
+            assert!(matches!(
+                host_result,
+                Err(TransportError::Rejected { ref code, .. }) if code == "UNAUTHORIZED"
+            ));
+        }
+        // The fifth failure trips the block.
+        let (host_result, agent_result) = tokio::join!(
+            server.accept(),
+            AgentSession::connect(addr, wrong, "Laptop-Test", "windows")
+        );
+        assert!(matches!(
+            agent_result,
+            Err(TransportError::Rejected { ref code, .. }) if code == "RATE_LIMITED"
+        ));
+        assert!(matches!(
+            host_result,
+            Err(TransportError::Rejected { ref code, .. }) if code == "RATE_LIMITED"
+        ));
+        // Even the correct code is refused while the IP is blocked.
+        let (_, agent_result) = tokio::join!(
+            server.accept(),
+            AgentSession::connect(addr, room, "Laptop-Test", "windows")
+        );
+        assert!(matches!(
+            agent_result,
+            Err(TransportError::Rejected { ref code, .. }) if code == "RATE_LIMITED"
+        ));
         server.close();
     }
 
