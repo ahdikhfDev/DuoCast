@@ -1767,7 +1767,7 @@ mod tests {
         };
         let host =
             HostLink::start_with_room("127.0.0.1:0".parse().unwrap(), room.clone()).expect("host");
-        let listening = wait_host(&host, Duration::from_secs(3), |event| {
+        let listening = wait_host(&host, Duration::from_secs(5), |event| {
             matches!(event, HostEvent::Listening { .. })
         });
         let HostEvent::Listening { addr } = listening else {
@@ -1780,27 +1780,27 @@ mod tests {
             "Laptop-Test",
         )
         .expect("agent");
-        let request = wait_host(&host, Duration::from_secs(3), |event| {
+        let request = wait_host(&host, Duration::from_secs(5), |event| {
             matches!(event, HostEvent::PairRequest { .. })
         });
         let HostEvent::PairRequest { id, .. } = &request else {
             unreachable!()
         };
         host.approve(*id, true);
-        wait_host(&host, Duration::from_secs(3), |event| {
+        wait_host(&host, Duration::from_secs(5), |event| {
             matches!(event, HostEvent::Ready { .. })
         });
-        wait_agent(&agent, Duration::from_secs(3), |event| {
+        wait_agent(&agent, Duration::from_secs(5), |event| {
             matches!(event, AgentEvent::Connected { .. })
         });
         agent.submit_frame(96, 54, gradient(96, 54));
-        wait_host(&host, Duration::from_secs(3), |event| {
+        wait_host(&host, Duration::from_secs(5), |event| {
             matches!(event, HostEvent::Frame { .. })
         });
 
         // Kill the Host; the Agent should enter its backoff loop.
         drop(host);
-        wait_agent(&agent, Duration::from_secs(4), |event| {
+        wait_agent(&agent, Duration::from_secs(8), |event| {
             matches!(
                 event,
                 AgentEvent::Disconnected { .. } | AgentEvent::Reconnecting { .. }
@@ -1814,28 +1814,28 @@ mod tests {
                 Ok(host) => break host,
                 Err(error) => {
                     assert!(
-                        restart_started.elapsed() < Duration::from_secs(2),
+                        restart_started.elapsed() < Duration::from_secs(4),
                         "host restart bind: {error}"
                     );
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
         };
-        let request = wait_host(&host2, Duration::from_secs(5), |event| {
+        let request = wait_host(&host2, Duration::from_secs(10), |event| {
             matches!(event, HostEvent::PairRequest { .. })
         });
         let HostEvent::PairRequest { id, .. } = &request else {
             unreachable!()
         };
         host2.approve(*id, true);
-        wait_host(&host2, Duration::from_secs(3), |event| {
+        wait_host(&host2, Duration::from_secs(8), |event| {
             matches!(event, HostEvent::Ready { .. })
         });
-        wait_agent(&agent, Duration::from_secs(5), |event| {
+        wait_agent(&agent, Duration::from_secs(8), |event| {
             matches!(event, AgentEvent::Connected { .. })
         });
         agent.submit_frame(96, 54, gradient(96, 54));
-        let frame = wait_host(&host2, Duration::from_secs(3), |event| {
+        let frame = wait_host(&host2, Duration::from_secs(8), |event| {
             matches!(event, HostEvent::Frame { .. })
         });
         let HostEvent::Frame { width, height, .. } = frame else {

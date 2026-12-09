@@ -30,7 +30,7 @@ use duocast_core::paths::AppPaths;
 use duocast_core::scene::Scene;
 use duocast_core::state::AppMode;
 use duocast_core::test_pattern::{TestPattern, TestTone, peak_level};
-use duocast_output::{OutputTarget, Publisher, VideoSettings};
+use duocast_output::{AudioSettings, OutputTarget, Publisher, VideoSettings};
 use duocast_protocol::{
     ReplayWindow,
     control::{ControlMessage, decode_frame, encode_frame},
@@ -596,14 +596,23 @@ fn output_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
         fps: 30,
         bitrate_kbps: 6_000,
     };
-    let mut publisher = Publisher::start(settings.clone(), OutputTarget::File(path.clone()))?;
+    let mut publisher = Publisher::start_with_audio(
+        settings.clone(),
+        AudioSettings::default(),
+        OutputTarget::File(path.clone()),
+    )?;
     let encoder = publisher.encoder().to_owned();
     let mut pattern = TestPattern::new(settings.width, settings.height);
     let frames = settings.fps * 2;
+    let audio_frames = AUDIO_SAMPLE_RATE / settings.fps;
+    let mut phase = 0.0;
     for index in 0..frames {
         let time = Duration::from_secs_f64(f64::from(index) / f64::from(settings.fps));
         let rgba = pattern.render(time);
         publisher.push_frame(rgba)?;
+        let mut audio = Vec::with_capacity((audio_frames * 2) as usize);
+        tone_stereo(440.0, 0.2, audio_frames as usize, &mut audio, &mut phase);
+        publisher.push_audio(&audio)?;
     }
     publisher.finish()?;
 
@@ -612,10 +621,8 @@ fn output_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
             "-v",
             "error",
             "-count_frames",
-            "-select_streams",
-            "v:0",
             "-show_entries",
-            "stream=codec_name,width,height,nb_read_frames",
+            "stream=codec_type,codec_name,width,height,nb_read_frames",
             "-of",
             "json",
         ])
@@ -628,11 +635,22 @@ fn output_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
         );
     }
     let report: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
-    let stream = &report["streams"][0];
-    let codec = stream["codec_name"].as_str().unwrap_or("");
-    let width = stream["width"].as_u64().unwrap_or(0);
-    let height = stream["height"].as_u64().unwrap_or(0);
-    let read_frames = stream["nb_read_frames"]
+    let streams = report["streams"].as_array().cloned().unwrap_or_default();
+    let video = streams
+        .iter()
+        .find(|stream| stream["codec_type"] == "video")
+        .cloned()
+        .unwrap_or_default();
+    let audio = streams
+        .iter()
+        .find(|stream| stream["codec_type"] == "audio")
+        .cloned()
+        .unwrap_or_default();
+    let codec = video["codec_name"].as_str().unwrap_or("");
+    let audio_codec = audio["codec_name"].as_str().unwrap_or("");
+    let width = video["width"].as_u64().unwrap_or(0);
+    let height = video["height"].as_u64().unwrap_or(0);
+    let read_frames = video["nb_read_frames"]
         .as_str()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
@@ -640,11 +658,13 @@ fn output_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
 
     Ok(serde_json::json!({
         "ok": codec == "h264"
+            && audio_codec == "aac"
             && width == u64::from(settings.width)
             && height == u64::from(settings.height)
             && read_frames >= u64::from(frames) - 5,
         "encoder": encoder,
         "codec": codec,
+        "audio_codec": audio_codec,
         "width": width,
         "height": height,
         "frames": read_frames,

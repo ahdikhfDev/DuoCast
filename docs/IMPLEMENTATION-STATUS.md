@@ -298,7 +298,7 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 |---|---|---|
 | Hardware H.264 encode | **Partial (output)** | `duocast-output` runs FFmpeg as a sidecar and selects `h264_mf`/`h264_qsv`/`h264_nvenc` (no x264). `--output-test` pushed 60 RGBA frames at 1920×1080@30 through `h264_mf` into FLV: H.264, 60 frames, 117,903 bytes in ~0.6 s. The Agent preview still uses OpenH264. |
 | RTMP publish | Not done | The target accepts `rtmp://` URLs, but only a local FLV file is tested; no platform stream key. |
-| Audio AAC + mux | Not done | The output is video-only. |
+| Audio AAC + mux | **Done (file)** | `Publisher::start_with_audio` feeds 48 kHz stereo f32 over a loopback TCP input; FFmpeg encodes AAC 160 kbps and muxes it with H.264. `--output-test` now produces H.264 + AAC, 60 frames, 150,429 bytes. RTMP is not tested. |
 | 3-output fan-out + status/reconnect | Not done | Needs the publisher/status layer. |
 | Recording MKV/MP4 + disk checks | Not done | |
 | Session stats/history | Partial | SQLite tables exist; output sessions are not recorded yet. |
@@ -343,16 +343,15 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 17. **Adaptive bitrate is heuristic** — it reacts to RTT, fps and the Agent's reported send bitrate, not measured packet loss or an explicit bandwidth probe, and it recreates the OpenH264 encoder on each change. Validate the policy on a real two-machine LAN before trusting the numbers.
 18. **Audio capture is Windows-only and partially validated** — WASAPI auto-convert provides f32 stereo 48 kHz, and the two-second ring test captured 91,680 system frames (played tone) and 77,280 mic frames (silent). Non-48 kHz formats now go through a linear resampler; audio hotplug restarts the audio threads when the default endpoint changes, but a physical device swap is untested. Opus, QUIC datagrams, jitter, gap PLC and the live Agent→Host mixer are validated (`--audio-link-test`, `agent_sends_opus_audio_to_host`, host-clock.png); the mix is clock-paced and sample-slip drift-corrected. Ping/Pong maps the Agent clock, video is held 60 ms, and the estimated A/V skew is -5 ms on loopback, but the clap/beep validation is not done; packet-loss injection is also not tested end-to-end.
 19. **FFmpeg is a sidecar dependency** — the output pipeline needs an external FFmpeg with `h264_mf`/`h264_qsv`/`h264_nvenc`. This lab used `C:\Users\ahdik\.local\bin\ffmpeg.exe`; a shipped build must bundle an LGPL build with notices/source offer or link FFmpeg/Media Foundation. No GPL x264 is selected.
-20. **Output is not wired to the UI** — the publisher only runs in `--output-test`; program-texture readback, Go Live/record buttons, AAC audio, RTMP and fan-out are pending.
+20. **Output is not wired to the UI** — the publisher runs only in `--output-test`; program-texture readback, Go Live/record buttons, RTMP and fan-out are pending. The audio path uses a loopback TCP input to FFmpeg (f32le → AAC).
 
 ## Next — Phase 6 outputs
 
-1. Feed the 1920×1080 program texture + `MixClock` output into `duocast-output` at 30 fps (GPU readback).
-2. Encode AAC and mux it with H.264; verify a video+audio FLV.
-3. Wire RTMP destinations (keys in the keychain) + Go Live, 3-output fan-out, per-output status and reconnect.
-4. Add recording MKV/MP4, disk checks and session stats.
-5. Bundle or link an LGPL FFmpeg build; remove the PATH dependency.
-6. Hardware H.264 for the Agent preview remains separate (OpenH264 software today).
+1. Feed the 1920×1080 program texture + `MixClock` output into `duocast-output` at 30 fps (GPU readback + audio TCP).
+2. Wire RTMP destinations (keys in the keychain) + Go Live, 3-output fan-out, per-output status and reconnect.
+3. Add recording MKV/MP4, disk checks and session stats.
+4. Bundle or link an LGPL FFmpeg build; remove the PATH dependency.
+5. Hardware H.264 for the Agent preview remains separate (OpenH264 software today).
 
 ## Validation remaining
 

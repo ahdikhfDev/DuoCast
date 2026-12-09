@@ -1,6 +1,6 @@
 # 08 — Encoding & Streaming Outputs
 
-> Status (2026-12-09): `crates/output` implements the first video-only slice: FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin and FLV mux. `--output-test` verified 60 frames at 1920×1080@30. AAC, RTMP publishing, fan-out, reconnects, recording and UI Go Live are not wired yet.
+> Status (2026-12-09): `crates/output` implements the first slice: FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV mux with H.264 + AAC. `--output-test` verified 60 frames at 1920×1080@30 with AAC (150,429 bytes). RTMP publishing, fan-out, reconnects, recording and UI Go Live are not wired yet.
 
 ## Goal
 

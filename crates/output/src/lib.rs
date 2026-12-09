@@ -7,10 +7,13 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Preferred hardware encoders, in order.
 pub const ENCODER_CANDIDATES: [&str; 3] = ["h264_mf", "h264_qsv", "h264_nvenc"];
@@ -58,6 +61,67 @@ impl VideoSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSettings {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bitrate_kbps: u32,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 160,
+        }
+    }
+}
+
+struct AudioSink {
+    receiver: Receiver<TcpStream>,
+    stream: Option<TcpStream>,
+    settings: AudioSettings,
+}
+
+impl AudioSink {
+    fn stream(&mut self) -> Result<&mut TcpStream, OutputError> {
+        if self.stream.is_none() {
+            let stream = self
+                .receiver
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| {
+                    OutputError::Ffmpeg("FFmpeg tidak menyambung ke input audio TCP".into())
+                })?;
+            let _ = stream.set_nodelay(true);
+            self.stream = Some(stream);
+        }
+        self.stream.as_mut().ok_or(OutputError::Closed)
+    }
+
+    fn write(&mut self, samples: &[f32]) -> Result<(), OutputError> {
+        let expected_channels = usize::from(self.settings.channels);
+        if !samples.len().is_multiple_of(expected_channels) {
+            return Err(OutputError::Frame(format!(
+                "audio harus kelipatan {expected_channels} sample"
+            )));
+        }
+        let stream = self.stream()?;
+        let mut bytes = Vec::with_capacity(samples.len() * 4);
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        stream.write_all(&bytes)?;
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        if let Some(stream) = self.stream.as_mut() {
+            let _ = stream.shutdown(Shutdown::Write);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputTarget {
     File(PathBuf),
     Rtmp(String),
@@ -67,6 +131,7 @@ pub enum OutputTarget {
 pub struct Publisher {
     child: Child,
     stdin: Option<ChildStdin>,
+    audio: Option<AudioSink>,
     encoder: &'static str,
     settings: VideoSettings,
     logs: Arc<Mutex<VecDeque<String>>>,
@@ -75,6 +140,23 @@ pub struct Publisher {
 
 impl Publisher {
     pub fn start(settings: VideoSettings, target: OutputTarget) -> Result<Self, OutputError> {
+        Self::start_inner(settings, None, target)
+    }
+
+    /// Start with a 48 kHz stereo f32 audio input muxed as AAC.
+    pub fn start_with_audio(
+        settings: VideoSettings,
+        audio: AudioSettings,
+        target: OutputTarget,
+    ) -> Result<Self, OutputError> {
+        Self::start_inner(settings, Some(audio), target)
+    }
+
+    fn start_inner(
+        settings: VideoSettings,
+        audio_settings: Option<AudioSettings>,
+        target: OutputTarget,
+    ) -> Result<Self, OutputError> {
         let ffmpeg = ffmpeg_path();
         let encoders = list_encoders(&ffmpeg)?;
         let encoder = choose_encoder(&encoders).ok_or(OutputError::NoHardwareEncoder)?;
@@ -89,39 +171,85 @@ impl Publisher {
             }
             OutputTarget::Rtmp(url) => url.clone(),
         };
+        let (audio_port, audio_rx) = if audio_settings.is_some() {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    let _ = stream.set_nodelay(true);
+                    let _ = tx.send(stream);
+                }
+            });
+            (Some(port), Some(rx))
+        } else {
+            (None, None)
+        };
+
         let size = format!("{}x{}", settings.width, settings.height);
         let fps = settings.fps.to_string();
         let bitrate = format!("{}k", settings.bitrate_kbps);
         let gop = (settings.fps * 2).to_string();
+        let mut args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-y".into(),
+            "-f".into(),
+            "rawvideo".into(),
+            "-pixel_format".into(),
+            "rgba".into(),
+            "-video_size".into(),
+            size,
+            "-framerate".into(),
+            fps,
+            "-i".into(),
+            "pipe:0".into(),
+        ];
+        if let Some(audio) = &audio_settings {
+            args.extend([
+                "-f".into(),
+                "f32le".into(),
+                "-ar".into(),
+                audio.sample_rate.to_string(),
+                "-ac".into(),
+                audio.channels.to_string(),
+                "-i".into(),
+                format!("tcp://127.0.0.1:{}", audio_port.expect("audio port")),
+                "-map".into(),
+                "0:v".into(),
+                "-map".into(),
+                "1:a".into(),
+            ]);
+        } else {
+            args.push("-an".into());
+        }
+        args.extend([
+            "-c:v".into(),
+            encoder.into(),
+            "-b:v".into(),
+            bitrate,
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-g".into(),
+            gop,
+        ]);
+        if let Some(audio) = &audio_settings {
+            args.extend([
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                format!("{}k", audio.bitrate_kbps),
+                "-ar".into(),
+                audio.sample_rate.to_string(),
+                "-ac".into(),
+                audio.channels.to_string(),
+            ]);
+        }
+        args.extend(["-f".into(), "flv".into(), target_arg.clone()]);
+
         let mut child = Command::new(&ffmpeg)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-f",
-                "rawvideo",
-                "-pixel_format",
-                "rgba",
-                "-video_size",
-                &size,
-                "-framerate",
-                &fps,
-                "-i",
-                "pipe:0",
-                "-an",
-                "-c:v",
-                encoder,
-                "-b:v",
-                &bitrate,
-                "-pix_fmt",
-                "yuv420p",
-                "-g",
-                &gop,
-                "-f",
-                "flv",
-                &target_arg,
-            ])
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -134,6 +262,15 @@ impl Publisher {
                 }
             })?;
         let stdin = child.stdin.take();
+        let audio = if let (Some(settings), Some(receiver)) = (audio_settings, audio_rx) {
+            Some(AudioSink {
+                receiver,
+                stream: None,
+                settings,
+            })
+        } else {
+            None
+        };
         let logs = Arc::new(Mutex::new(VecDeque::new()));
         let log_thread = child.stderr.take().map(|stderr| {
             let logs = Arc::clone(&logs);
@@ -151,6 +288,7 @@ impl Publisher {
         Ok(Self {
             child,
             stdin,
+            audio,
             encoder,
             settings,
             logs,
@@ -164,6 +302,18 @@ impl Publisher {
 
     pub fn settings(&self) -> &VideoSettings {
         &self.settings
+    }
+
+    pub fn audio_settings(&self) -> Option<&AudioSettings> {
+        self.audio.as_ref().map(|sink| &sink.settings)
+    }
+
+    /// Write interleaved f32 audio for the configured AAC input.
+    pub fn push_audio(&mut self, samples: &[f32]) -> Result<(), OutputError> {
+        let Some(sink) = self.audio.as_mut() else {
+            return Err(OutputError::Frame("audio input tidak aktif".into()));
+        };
+        sink.write(samples)
     }
 
     /// Write one tightly packed RGBA frame.
@@ -193,6 +343,9 @@ impl Publisher {
     /// Close stdin, wait for FFmpeg and fail if it exited non-zero.
     pub fn finish(mut self) -> Result<(), OutputError> {
         self.stdin.take();
+        if let Some(mut audio) = self.audio.take() {
+            audio.close();
+        }
         let status = self.child.wait()?;
         if let Some(thread) = self.log_thread.take() {
             let _ = thread.join();
@@ -213,6 +366,9 @@ impl Publisher {
 impl Drop for Publisher {
     fn drop(&mut self) {
         self.stdin.take();
+        if let Some(mut audio) = self.audio.take() {
+            audio.close();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(thread) = self.log_thread.take() {
