@@ -944,26 +944,37 @@ fn program_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     if primary.exists() {
         std::fs::remove_file(&primary)?;
     }
-    let mut endpoints = vec![LiveEndpoint::recording("Utama", primary.clone())];
-    let fanout = if cli.program_test_fanout.as_os_str().is_empty() {
-        None
-    } else {
+    let mut output_paths = vec![primary];
+    if !cli.program_test_fanout.as_os_str().is_empty() {
         let path = cli.program_test_fanout.clone();
         if path.exists() {
             std::fs::remove_file(&path)?;
         }
-        endpoints.push(LiveEndpoint::recording("Fan-out", path.clone()));
-        Some(path)
-    };
+        output_paths.push(path);
+    }
+    for path in &cli.program_test_extra {
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        output_paths.push(path.clone());
+    }
+    let endpoints: Vec<LiveEndpoint> = output_paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let label = if index == 0 {
+                "Utama".to_owned()
+            } else {
+                format!("Fan-out {index}")
+            };
+            LiveEndpoint::recording(label, path.clone())
+        })
+        .collect();
     let run = run_program(endpoints, &settings, seconds)?;
 
     let mut files = Vec::new();
     let mut all_ok = true;
-    let mut paths = vec![primary];
-    if let Some(path) = fanout {
-        paths.push(path);
-    }
-    for path in paths {
+    for path in output_paths {
         let probe = probe_media(&path)?;
         let file_ok = probe_ok(&probe, &settings, run.frames);
         all_ok &= file_ok;

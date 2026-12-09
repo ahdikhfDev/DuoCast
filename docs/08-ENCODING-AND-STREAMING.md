@@ -1,6 +1,6 @@
 # 08 — Encoding & Streaming Outputs
 
-> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture back from wgpu, pairs each frame with `MixClock` stereo audio, and fans out to up to three RTMP destinations plus one local recording. `--program-test` verified two simultaneous files at 1920x1080@30 with H.264 + AAC, 60 frames each and zero drops; `--rtmp-test` published 60 frames over real RTMP to an FFmpeg listener; UI Go Live recorded a 1920x1080@60 MKV. External platform auth and three simultaneous remote destinations remain untested.
+> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture back from wgpu, pairs each frame with `MixClock` stereo audio, and fans out to up to three RTMP destinations plus one local recording. `--program-test` verified three simultaneous files at 1920x1080@30 with H.264 + AAC, 60 frames each and zero drops; `--rtmp-test` published 60 frames over real RTMP to an FFmpeg listener; UI Go Live recorded a 1920x1080@60 MKV. External platform auth and three simultaneous remote destinations remain untested.
 
 ## Goal
 
@@ -27,7 +27,7 @@ audio_mix (48kHz stereo)
 ### Implemented sidecar slice (2026-12-09)
 
 - `duocast-output::LiveSession` owns one FFmpeg child per endpoint. The UI submits the composed RGBA frame (read back from the program texture) plus exactly one frame of `MixClock` stereo audio; the worker writes the same bytes to every publisher.
-- This means the current slice **re-encodes per endpoint** (H.264 + AAC in each FFmpeg). Two simultaneous files were verified; a single encoder with shared packets/tee and per-output muxing is still the target for 3 RTMP outputs.
+- This means the current slice **re-encodes per endpoint** (H.264 + AAC in each FFmpeg). Three simultaneous 1080p30 files were verified; a single encoder with shared packets/tee and per-output muxing is still the target for 3 RTMP outputs.
 - The queue is two frames deep. If an output falls behind, frames are dropped and counted instead of growing latency.
 - Network failures retry with 1/2/4/8/15 s backoff and stop after 5 attempts; missing FFmpeg, no hardware encoder, and local recording failures are fatal (a recording retry would overwrite the file).
 - Recording container follows the extension: `.mkv` (matroska), `.mp4` (mp4 + faststart), otherwise FLV. RTMP always uses FLV.

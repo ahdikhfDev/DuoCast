@@ -154,6 +154,10 @@ pub struct Cli {
     )]
     pub program_test_fanout: PathBuf,
 
+    /// Additional fan-out files for --program-test (repeatable).
+    #[arg(long, value_name = "FLV")]
+    pub program_test_extra: Vec<PathBuf>,
+
     /// Seconds to encode for --program-test.
     #[arg(long, value_name = "SECS", default_value_t = 2.0)]
     pub program_test_seconds: f64,

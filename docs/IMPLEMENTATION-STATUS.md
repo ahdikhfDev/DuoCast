@@ -299,7 +299,7 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | Hardware H.264 encode | **Partial (output + UI)** | `duocast-output` runs FFmpeg as a sidecar and selects `h264_mf`/`h264_qsv`/`h264_nvenc` (no x264). `--program-test` read the 1920x1080 program texture back from wgpu, paired it with `MixClock` audio, and fanned out to two files: 60 frames each, H.264 + AAC, 153,454 bytes per file, 0 dropped. The Agent preview still uses OpenH264. |
 | RTMP publish | **Partial (loopback proven)** | Go Live builds `rtmp_url + "/" + key` from SQLite/keychain destinations, starts one publisher per output, and retries network failures with 1-15 s backoff (5 attempts). `--rtmp-test` published 2 s to a real FFmpeg RTMP listener on `rtmp://127.0.0.1:19350/live/duocast`: 60 H.264 frames + AAC 48 kHz stereo, 153,972 bytes received, 0 dropped. An external platform auth test is still missing. |
 | Audio AAC + mux | **Done (file + UI)** | `Publisher::start_with_audio` feeds 48 kHz stereo f32 over a loopback TCP input; FFmpeg encodes AAC 160 kbps and muxes it with H.264. `--output-test` produces H.264 + AAC; `--program-test` produced 2 s of 48 kHz stereo AAC; UI Go Live recorded 54 video frames + 48 kHz stereo AAC. |
-| 3-output fan-out + status/reconnect | **Partial** | `LiveSession` owns one publisher per endpoint, a 2-frame queue that drops instead of growing latency, per-output status/restart counters, 1-15 s exponential reconnect capped at 5 attempts, and fatal handling for missing FFmpeg/hardware/recordings. Two simultaneous file outputs were proven; three RTMP targets were not. Each endpoint currently runs its own FFmpeg encoder, so this is frame-level fan-out, not yet one shared encode. |
+| 3-output fan-out + status/reconnect | **Partial** | `LiveSession` owns one publisher per endpoint, a 2-frame queue that drops instead of growing latency, per-output status/restart counters, 1-15 s exponential reconnect capped at 5 attempts, and fatal handling for missing FFmpeg/hardware/recordings. Three simultaneous 1920x1080@30 file outputs were proven (60 frames each, 0 drops); three RTMP targets were not. Each endpoint currently runs its own FFmpeg encoder, so this is frame-level fan-out, not yet one shared encode. |
 | Recording MKV/MP4 + disk checks | **Partial** | Container follows the extension: `.mkv` -> matroska, `.mp4` -> mp4 + faststart, `.flv` -> flv. UI Go Live wrote a 0.92 s 1920x1080@60 MKV (54 frames, AAC 48 kHz stereo, 75,521 bytes). Before recording, Windows free-space is checked: <5 GB adds a warning, <500 MB skips recording while streaming continues. Crash recovery/fragmented MP4 is not implemented. |
 | Session stats/history | **Done (basic)** | Go Live calls `start_session` on success and `finish_session` on Stop or window close (Drop finalizes the recording). `avg_fps`, target bitrate, dropped frames and output errors are stored; each output error is logged as a `session_events` row. A UI history screen is not built yet. |
 
@@ -309,6 +309,7 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 cargo run -p duocast -- --program-test \
   --program-test-save ./tmp/program-test.flv \
   --program-test-fanout ./tmp/program-test-fanout.flv \
+  --program-test-extra ./tmp/program-test-3.flv \
   --program-test-seconds 2
 ```
 
@@ -325,11 +326,13 @@ Observed on Windows 11 / Intel UHD 770 / Vulkan:
   "readback_bytes": 497664000,
   "outputs": [
     { "label": "Utama", "encoder": "h264_mf", "frames": 60, "fatal": false },
-    { "label": "Fan-out", "encoder": "h264_mf", "frames": 60, "fatal": false }
+    { "label": "Fan-out 1", "encoder": "h264_mf", "frames": 60, "fatal": false },
+    { "label": "Fan-out 2", "encoder": "h264_mf", "frames": 60, "fatal": false }
   ],
   "files": [
-    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 60, "audio_rate": 48000, "audio_channels": 2, "bytes": 153454, "ok": true },
-    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 60, "audio_rate": 48000, "audio_channels": 2, "bytes": 153454, "ok": true }
+    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 60, "audio_rate": 48000, "audio_channels": 2, "bytes": 153384, "ok": true },
+    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 60, "audio_rate": 48000, "audio_channels": 2, "bytes": 153384, "ok": true },
+    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 60, "audio_rate": 48000, "audio_channels": 2, "bytes": 153384, "ok": true }
   ],
   "ok": true
 }
