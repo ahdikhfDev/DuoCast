@@ -1628,7 +1628,20 @@ impl DuoCastApp {
 
     fn poll_live_status(&mut self) {
         if let Some(session) = &self.live {
-            self.live_status = session.status();
+            let status = session.status();
+            let all_fatal =
+                !status.outputs.is_empty() && status.outputs.iter().all(|output| output.fatal);
+            self.live_status = status;
+            if all_fatal {
+                let error = self
+                    .live_status
+                    .outputs
+                    .iter()
+                    .find_map(|output| output.last_error.clone())
+                    .unwrap_or_else(|| "semua output gagal".to_owned());
+                self.stop_live();
+                self.toast(format!("Go Live berhenti: {error}"), ToastKind::Error);
+            }
         }
     }
 
