@@ -5,6 +5,10 @@
 //! sums the three sources, applies a -1 dBFS ceiling limiter and reports
 //! peak/RMS levels. Capture/Opus transport are wired in later slices.
 
+pub mod opus;
+
+pub use opus::{OPUS_BITRATE_BPS, OPUS_FRAME_MS, OPUS_FRAME_SAMPLES, OpusCodec, OpusError};
+
 /// Internal sample rate for the mix.
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Interleaved stereo.

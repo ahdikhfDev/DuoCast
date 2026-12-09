@@ -18,7 +18,8 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
 use duocast_audio::{
-    ChannelConfig, LIMIT, Mixer, SAMPLE_RATE as AUDIO_SAMPLE_RATE, encode_pcm16_wav, tone_stereo,
+    CHANNELS, ChannelConfig, LIMIT, Mixer, OPUS_FRAME_SAMPLES, OpusCodec,
+    SAMPLE_RATE as AUDIO_SAMPLE_RATE, encode_pcm16_wav, tone_stereo,
 };
 use duocast_capture::{AudioKind, CaptureEngine, CaptureStatus};
 use duocast_compositor::{Compositor, SharedHostTexture};
@@ -105,6 +106,19 @@ fn run() -> anyhow::Result<()> {
             .unwrap_or(false)
         {
             anyhow::bail!("tidak ada Host DuoCast ditemukan di LAN");
+        }
+        return Ok(());
+    }
+
+    if cli.audio_opus_test || cli.audio_opus_save.is_some() {
+        let report = audio_opus_test(&cli)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("audio Opus test gagal: round-trip atau bitrate di luar batas");
         }
         return Ok(());
     }
@@ -531,6 +545,49 @@ fn capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
 /// that a self-capture screenshot produces.
 /// End-to-end QUIC check: Host + Agent in one process, pairing approval,
 /// encrypted control and one encrypted video frame.
+fn audio_opus_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    let mut codec = OpusCodec::new()?;
+    let mut phase = 0.0;
+    let mut input = Vec::new();
+    tone_stereo(
+        1_000.0,
+        0.5,
+        AUDIO_SAMPLE_RATE as usize,
+        &mut input,
+        &mut phase,
+    );
+    let mut packets = 0usize;
+    let mut bytes = 0usize;
+    let mut decoded = Vec::new();
+    for frame in input.as_chunks::<{ OPUS_FRAME_SAMPLES * CHANNELS }>().0 {
+        let packet = codec.encode(frame)?.to_vec();
+        bytes += packet.len();
+        packets += 1;
+        decoded.extend_from_slice(codec.decode(&packet)?);
+    }
+    let peak = peak_level(&decoded);
+    let rms = rms(&decoded);
+    let kbps = bytes as f32 * 8.0 / 1_000.0;
+    let wav_path = cli.audio_opus_save.as_ref().map(|path| {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        std::fs::write(path, encode_pcm16_wav(&decoded)).ok();
+        path.display().to_string()
+    });
+
+    Ok(serde_json::json!({
+        "ok": packets == 50 && (60.0..220.0).contains(&kbps) && rms > 0.2,
+        "packets": packets,
+        "bytes": bytes,
+        "kbps": kbps,
+        "decoded_frames": decoded.len() / CHANNELS,
+        "peak": peak,
+        "rms": rms,
+        "wav": wav_path,
+    }))
+}
+
 fn audio_capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     let seconds = cli.audio_capture_seconds.clamp(0.5, 10.0);
     let mut engine = CaptureEngine::start(0, true, true)

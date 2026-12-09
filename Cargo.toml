@@ -66,6 +66,7 @@ eframe = { version = "0.38", default-features = false, features = [
 egui = "0.38"
 tempfile = "3.20"
 proptest = "1.7"
+opus-pure = "0.2.6"
 
 [profile.release]
 lto = "thin"

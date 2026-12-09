@@ -110,6 +110,14 @@ pub struct Cli {
     #[arg(long, value_name = "WAV")]
     pub audio_capture_save: Option<PathBuf>,
 
+    /// Phase 5 Opus check: encode/decode one second of tone at 48 kHz stereo.
+    #[arg(long)]
+    pub audio_opus_test: bool,
+
+    /// Save the decoded Opus tone to a 16-bit WAV.
+    #[arg(long, value_name = "WAV")]
+    pub audio_opus_save: Option<PathBuf>,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,

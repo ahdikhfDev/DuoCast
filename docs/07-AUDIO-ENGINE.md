@@ -1,6 +1,6 @@
 # 07 — Audio Engine
 
-> Status (2026-12-09): the mixer core exists in `crates/audio` (3-channel 48 kHz stereo f32, dB gain, 20 ms fades, −1 dBFS ceiling, peak/RMS, PCM16 WAV evidence). WASAPI now delivers f32 stereo 48 kHz PCM through `AUTOCONVERTPCM` into 2-second rings; `--audio-capture-test` captured and mixed system + mic frames. The limiter is a hard clamp until the 5 ms lookahead lands; non-convertible devices fall back to meters, and Opus/jitter/sync are next.
+> Status (2026-12-09): the mixer core exists in `crates/audio` (3-channel 48 kHz stereo f32, dB gain, 20 ms fades, −1 dBFS ceiling, peak/RMS, PCM16 WAV evidence). WASAPI now delivers f32 stereo 48 kHz PCM through `AUTOCONVERTPCM` into 2-second rings; `--audio-capture-test` captured and mixed system + mic frames. The Opus codec wrapper (pure-Rust `opus-pure`, 20 ms stereo, 128 kbps) round-trips a tone in `--audio-opus-test`. The limiter is a hard clamp until the 5 ms lookahead lands; non-convertible devices fall back to meters, and the Opus transport/jitter/sync are next.
 
 ## Channels
 
@@ -41,7 +41,7 @@ capture → resample (rubato) → mono/stereo mapping → gain
 
 ## Remote audio
 
-- Agent capture audio sistem, encode Opus 48kHz stereo, 20ms frame, 128kbps (bisa turun 96kbps).
+- Agent capture audio sistem, encode Opus 48kHz stereo, 20ms frame, 128kbps (bisa turun 96kbps). Codec sudah divalidasi (`--audio-opus-test`, 130.96 kbps, RMS 0.352); envelope QUIC dan jitter buffer belum.
 - Dikirim bersama video lewat QUIC; timestamp monotonic.
 - Host jitter buffer adaptif 40–200ms; target 60ms LAN / 120ms internet.
 - Packet loss: Opus PLC; FEC opsional fase 2.
