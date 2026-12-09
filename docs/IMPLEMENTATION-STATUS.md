@@ -165,9 +165,9 @@ duocast-compositor  7 passed (4 of them read pixels back from a real GPU)
 duocast-core       56 passed
 duocast-protocol   30 passed
 duocast-storage    11 passed
-duocast-transport   9 passed (QUIC, expiry, rate limit, resume token)
+duocast-transport  10 passed (QUIC, expiry, rate limit, resume token, certificate pin)
 duocast-session     4 passed (H.264 link, keyframe, RTT/stats, resume, rejection, Host-restart reconnect)
-total             125 passed, 0 failed
+total             126 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -202,6 +202,7 @@ total             125 passed, 0 failed
 | Auto-reconnect | **Done (backoff)** | Agent detects `CONNECTION_CLOSE`, retries 1/2/4/8/8 s with the same room/code; a trusted token skips approval while the Host process stays alive; test restarts the Host and receives a new frame after re-approval |
 | Pairing expiry + rate limit | **Done** | Room TTL 10 min → `ROOM_EXPIRED`; 5 wrong attempts per IP in 10 min → 10 min `RATE_LIMITED` block; Host UI shows a countdown and “Kode baru”. Tests: `room_expires_after_ttl`, `five_wrong_codes_block_the_ip` |
 | Trusted-session resume | **Done** | The Host issues a 32-byte token after the first approval; the Agent stores it in memory and presents it on reconnect. A matching token skips both the 10-minute code window and the approval dialog, and survives until the Host process restarts. UI shows "tersambung ulang". Tests: `resume_token_skips_a_second_approval`, `resume_token_comparison_is_exact`, `agent_resumes_without_a_second_approval` |
+| TLS certificate pinning | **Done (session-scoped)** | The first successful handshake records the Host leaf SHA-256 fingerprint (TOFU, authenticated by the code + SAS + approval). Reconnects require the same certificate; a mismatch emits `CertificateChanged`, clears the pin/token and asks for a new approval. Not persisted across Agent restarts. Test: `certificate_pin_blocks_a_different_host` |
 | mDNS discovery | **Done** | Host advertises `_duocast._udp.local.` with room/proto/host; Agent browses, prefers an address on its own subnet, and fills IP + room in the UI. Pair code is not advertised. |
 | Discovery test | **Done** | `--discover-test` found `THIRTY` at `192.168.1.200:47800`, room `D6P27N4A508D`, proto 1 |
 | Keyframe request | **Done** | Host sends `request_keyframe` on session start and decode error; Agent receives it on a background control task, forces an OpenH264 IDR, and the UI shows `IDR` on the next frame |
@@ -298,7 +299,7 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 8. **FFmpeg licensing** — no FFmpeg is linked yet. The planned LGPL-only build, hardware encoders and OpenH264 fallback still need legal and distribution review (docs `01`, `15`).
 9. **GPU test skip** — 4 compositor tests skip when no adapter or Vulkan external-memory feature is present. A passing CI run without a GPU driver proves compilation, not pixels; the pixel proof above is from the local Intel UHD 770.
 10. **Static-screen stall** — WGC is update-driven, so a completely static desktop can deliver no frames for seconds. The current 3 s `CAPTURE_STALLED` warning may fire during normal idle use; the UI animation in the benchmark hides it. Treat "no update" as idle rather than a fault in a later pass.
-11. **TLS is accept-any** — the Agent accepts the Host's self-signed certificate because the X25519 SAS authenticates the session. Certificate pinning/trusted-host storage is still required before exposing the LAN port beyond a trusted network.
+11. **TLS pinning is TOFU and session-scoped** — the first handshake accepts the self-signed Host certificate because the code + SAS + approval authenticate it, then the leaf SHA-256 is pinned in Agent memory. Reconnects verify it. The pin is not persisted across Agent restarts and there is no CA chain validation, so a fresh Agent process still trusts the first Host it reaches.
 12. **Reject flush** — a rejected handshake sleeps 100 ms so the QUIC rejection reaches the Agent before the connection closes. This is a small fix; a proper acknowledgment or connection-close frame is cleaner.
 13. **H.264 is software-only** — OpenH264 encodes/decodes on the CPU. The local FFmpeg has Media Foundation/NVENC/QSV encoders, but no FFmpeg is linked; the shipped build must use an LGPL-compatible path (no GPL x264). Pairing expiry/rate limiting are now in memory; a Host restart clears the block list.
 14. **Agent preview is CPU-bound** — the Agent captures 960×540 RGBA and converts to YUV/H.264 at 15 fps. The shared GPU texture is not yet fed into a hardware encoder. Expect higher CPU on the Agent than the Host until GPU encode lands. OpenH264 source builds may also need nasm/cmake on the macOS/Linux CI runners.
@@ -308,7 +309,7 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 ## Next phase — finish Phase 4
 
 1. Move H.264 to a hardware encoder (Media Foundation / NVENC / QSV first; keep the GPL `libx264` path out of the shipped build) and feed the existing uni-stream framing.
-2. Pin the TLS certificate after first trust and feed RTT/bitrate into an adaptive bitrate loop.
+2. Feed RTT/bitrate into an adaptive bitrate loop and persist the pinned Host fingerprint in SQLite so it survives an Agent restart.
 3. Feed the Agent's GPU shared texture or a hardware encoder surface directly so preview/encode do not drop back to CPU.
 4. Add monitor hotplug/source-lost recovery while the output stays alive.
 5. Keep the test-pattern and WASAPI paths for deterministic CI.

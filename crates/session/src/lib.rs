@@ -19,7 +19,8 @@ use duocast_core::ids::{new_pair_code, new_room_id};
 use duocast_protocol::{ControlMessage, VideoFlags};
 pub use duocast_transport::PAIRING_TTL;
 use duocast_transport::{
-    AgentSession, HostRoom, HostServer, JoinRoom, PairRequest, PairingApprover, TransportError,
+    AgentConnectOptions, AgentSession, HostRoom, HostServer, JoinRoom, PairRequest,
+    PairingApprover, TransportError,
 };
 use openh264::OpenH264API;
 use openh264::decoder::Decoder;
@@ -96,6 +97,8 @@ pub enum AgentEvent {
         sas: String,
         remote: String,
         resumed: bool,
+        fingerprint: Option<String>,
+        tls_pinned: bool,
     },
     FrameSent {
         frame_id: u32,
@@ -107,6 +110,7 @@ pub enum AgentEvent {
     KeyframeRequested {
         reason: String,
     },
+    CertificateChanged,
     Latency {
         rtt_ms: u32,
     },
@@ -640,11 +644,12 @@ async fn agent_loop(
 ) {
     let mut attempt = 0usize;
     let mut resume_token: Option<String> = None;
+    let mut pinned_cert: Option<String> = None;
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
-        let connect = AgentSession::connect_with_resume(
+        let connect = AgentSession::connect_with_options(
             addr,
             JoinRoom {
                 room_id: room_id.clone(),
@@ -652,14 +657,22 @@ async fn agent_loop(
             },
             device_name.clone(),
             std::env::consts::OS,
-            resume_token.clone(),
+            AgentConnectOptions {
+                resume_token: resume_token.clone(),
+                pinned_cert: pinned_cert.clone(),
+            },
         )
         .await;
         match connect {
             Ok(mut session) => {
                 attempt = 0;
                 resume_token = session.resume_token().map(str::to_owned);
+                if pinned_cert.is_none() {
+                    pinned_cert = session.server_fingerprint().map(str::to_owned);
+                }
                 let resumed = session.is_resumed();
+                let fingerprint = session.server_fingerprint().map(str::to_owned);
+                let tls_pinned = session.is_tls_pinned();
                 let sas = session.sas().to_owned();
                 *sas_slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(sas.clone());
                 if events
@@ -667,6 +680,8 @@ async fn agent_loop(
                         sas,
                         remote: addr.to_string(),
                         resumed,
+                        fingerprint,
+                        tls_pinned,
                     })
                     .is_err()
                 {
@@ -717,6 +732,15 @@ async fn agent_loop(
                 // retrying would hammer the approval gate.
                 let _ = events.send(AgentEvent::Error(format!("{code}: {message}")));
                 return;
+            }
+            Err(TransportError::CertificatePinMismatch) => {
+                // The Host restarted with a new certificate or something is
+                // impersonating it. Drop the pin and old resume token, warn,
+                // then retry as a fresh pairing: the user must approve again.
+                let _ = events.send(AgentEvent::CertificateChanged);
+                pinned_cert = None;
+                resume_token = None;
+                // Fall through to the reconnect backoff.
             }
             Err(_) => {
                 // Network/timeout: fall through to the reconnect backoff.
@@ -1082,10 +1106,18 @@ mod tests {
         let connected = wait_agent(&agent, Duration::from_secs(3), |event| {
             matches!(event, AgentEvent::Connected { .. })
         });
-        assert!(matches!(
-            connected,
-            AgentEvent::Connected { resumed: false, .. }
-        ));
+        let AgentEvent::Connected {
+            resumed,
+            fingerprint,
+            tls_pinned,
+            ..
+        } = connected
+        else {
+            unreachable!()
+        };
+        assert!(!resumed);
+        assert!(!tls_pinned, "the first connection is TOFU");
+        let fingerprint = fingerprint.expect("server fingerprint");
 
         // Drop the connection on the Host side without stopping the server.
         // The Agent reconnects with the token from the first approval, so the
@@ -1098,10 +1130,24 @@ mod tests {
         let reconnected = wait_agent(&agent, Duration::from_secs(6), |event| {
             matches!(event, AgentEvent::Connected { resumed: true, .. })
         });
-        assert!(matches!(
-            reconnected,
-            AgentEvent::Connected { resumed: true, .. }
-        ));
+        let AgentEvent::Connected {
+            resumed,
+            fingerprint: reconnected_fingerprint,
+            tls_pinned,
+            ..
+        } = reconnected
+        else {
+            unreachable!()
+        };
+        assert!(resumed);
+        assert!(
+            tls_pinned,
+            "the reconnect must verify the pinned certificate"
+        );
+        assert_eq!(
+            reconnected_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
     }
 
     #[test]

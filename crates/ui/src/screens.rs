@@ -1243,6 +1243,21 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                         if let Some(rtt) = app.agent_rtt_ms {
                             ui.label(theme::muted(format!("RTT {rtt} ms")));
                         }
+                        if let Some(fingerprint) = app.agent_fingerprint.as_deref() {
+                            let short = if fingerprint.len() > 12 {
+                                format!("{}…", &fingerprint[..12])
+                            } else {
+                                fingerprint.to_owned()
+                            };
+                            ui.label(theme::muted(format!(
+                                "TLS {} · {short}",
+                                if app.agent_tls_pinned {
+                                    "pinned"
+                                } else {
+                                    "TOFU"
+                                }
+                            )));
+                        }
                     } else {
                         theme::chip(
                             ui,

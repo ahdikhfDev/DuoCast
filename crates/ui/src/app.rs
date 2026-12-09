@@ -179,6 +179,8 @@ pub struct DuoCastApp {
     pub link_status: String,
     pub agent_link_sas: Option<String>,
     pub agent_rtt_ms: Option<u32>,
+    pub agent_fingerprint: Option<String>,
+    pub agent_tls_pinned: bool,
     pub last_agent_submit: Instant,
     pub auto_approve: bool,
     pub auto_join_discovered: bool,
@@ -272,6 +274,8 @@ impl DuoCastApp {
             link_status: "Belum tersambung".to_owned(),
             agent_link_sas: None,
             agent_rtt_ms: None,
+            agent_fingerprint: None,
+            agent_tls_pinned: false,
             last_agent_submit: Instant::now(),
             auto_approve: bootstrap.auto_approve,
             auto_join_discovered: bootstrap.auto_join,
@@ -614,6 +618,8 @@ impl DuoCastApp {
                 self.agent_link = Some(link);
                 self.agent_link_sas = None;
                 self.agent_rtt_ms = None;
+                self.agent_fingerprint = None;
+                self.agent_tls_pinned = false;
                 self.link_status = format!("Menyambung ke {addr}…");
                 self.toast("Mencari Host di jaringan…", ToastKind::Info);
                 // The Agent sends H.264 preview frames, so it needs the CPU
@@ -633,6 +639,8 @@ impl DuoCastApp {
         self.agent_link = None;
         self.agent_link_sas = None;
         self.agent_rtt_ms = None;
+        self.agent_fingerprint = None;
+        self.agent_tls_pinned = false;
         self.link_status = "Terputus".to_owned();
     }
 
@@ -776,8 +784,12 @@ impl DuoCastApp {
                     sas,
                     remote,
                     resumed,
+                    fingerprint,
+                    tls_pinned,
                 } => {
                     self.agent_link_sas = Some(sas.clone());
+                    self.agent_fingerprint = fingerprint;
+                    self.agent_tls_pinned = tls_pinned;
                     self.link_status = if resumed {
                         format!("Tersambung ulang ke {remote} · SAS {sas}")
                     } else {
@@ -808,6 +820,15 @@ impl DuoCastApp {
                 AgentEvent::KeyframeRequested { reason } => {
                     self.link_status = format!("Keyframe diminta: {reason}");
                 }
+                AgentEvent::CertificateChanged => {
+                    self.agent_fingerprint = None;
+                    self.agent_tls_pinned = false;
+                    self.link_status = "Sertifikat Host berubah; minta approval baru.".to_owned();
+                    self.toast(
+                        "Sertifikat Host berubah. Setujui pairing baru setelah verifikasi SAS.",
+                        ToastKind::Warning,
+                    );
+                }
                 AgentEvent::Latency { rtt_ms } => {
                     self.agent_rtt_ms = Some(rtt_ms);
                 }
@@ -837,6 +858,8 @@ impl DuoCastApp {
             self.agent_link = None;
             self.agent_link_sas = None;
             self.agent_rtt_ms = None;
+            self.agent_fingerprint = None;
+            self.agent_tls_pinned = false;
         }
     }
 

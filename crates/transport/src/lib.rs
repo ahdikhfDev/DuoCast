@@ -10,12 +10,13 @@
 //! the UI wiring are the next Phase 4 tasks; the framing and encryption are
 //! already the final protocol shape.
 //!
-//! TLS uses a self-signed certificate and the client accepts it because the
-//! session is authenticated end-to-end by the SAS derived from both X25519
-//! keys. Pinning the TLS certificate is a separate hardening step.
+//! TLS uses a self-signed certificate. The first connection is
+//! trust-on-first-use, authenticated end-to-end by the code + SAS + Host
+//! approval; later connections must present the pinned leaf certificate.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,7 @@ use duocast_protocol::{MAX_CONTROL_MESSAGE, PROTOCOL_VERSION, ReplayWindow};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 use tracing::{info, warn};
 
@@ -52,6 +54,8 @@ pub enum TransportError {
     Quic(#[from] quinn::ConnectionError),
     #[error("QUIC connect: {0}")]
     Connect(#[from] quinn::ConnectError),
+    #[error("sertifikat Host tidak cocok dengan pin")]
+    CertificatePinMismatch,
     #[error("stream: {0}")]
     Stream(String),
     #[error("protocol: {0}")]
@@ -81,6 +85,18 @@ pub struct HostRoom {
 pub struct JoinRoom {
     pub room_id: String,
     pub pair_code: String,
+}
+
+/// Optional trust state for an Agent connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentConnectOptions {
+    /// Token from a previous approval; lets the Host skip the approval dialog.
+    pub resume_token: Option<String>,
+    /// SHA-256 hex fingerprint of the Host leaf certificate. When set, the
+    /// TLS handshake fails unless the Host presents exactly this certificate.
+    /// When empty, the first certificate is accepted trust-on-first-use and
+    /// the caller can pin its fingerprint for later reconnects.
+    pub pinned_cert: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,6 +427,8 @@ pub struct AgentSession {
     sas: String,
     resume_token: Option<String>,
     resumed: bool,
+    server_fingerprint: Option<String>,
+    tls_pinned: bool,
 }
 
 impl AgentSession {
@@ -420,7 +438,14 @@ impl AgentSession {
         device_name: impl Into<String>,
         platform: impl Into<String>,
     ) -> Result<Self, TransportError> {
-        Self::connect_with_resume(addr, room, device_name, platform, None).await
+        Self::connect_with_options(
+            addr,
+            room,
+            device_name,
+            platform,
+            AgentConnectOptions::default(),
+        )
+        .await
     }
 
     /// Connect with the resume token issued by a previous approval. When the
@@ -432,16 +457,47 @@ impl AgentSession {
         platform: impl Into<String>,
         resume_token: Option<String>,
     ) -> Result<Self, TransportError> {
+        Self::connect_with_options(
+            addr,
+            room,
+            device_name,
+            platform,
+            AgentConnectOptions {
+                resume_token,
+                pinned_cert: None,
+            },
+        )
+        .await
+    }
+
+    /// Connect with a resume token and/or a pinned Host certificate.
+    pub async fn connect_with_options(
+        addr: SocketAddr,
+        room: JoinRoom,
+        device_name: impl Into<String>,
+        platform: impl Into<String>,
+        options: AgentConnectOptions,
+    ) -> Result<Self, TransportError> {
+        let tls_pinned = options.pinned_cert.is_some();
         let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().expect("client bind addr"))
             .map_err(|error| TransportError::Endpoint(error.to_string()))?;
-        endpoint.set_default_client_config(client_config()?);
+        let (client_config, pin_mismatch) = client_config(options.pinned_cert.as_deref())?;
+        endpoint.set_default_client_config(client_config);
 
         let connecting = endpoint
             .connect(addr, TLS_SERVER_NAME)
             .map_err(TransportError::Connect)?;
-        let connection = timeout(HANDSHAKE_TIMEOUT, connecting)
-            .await
-            .map_err(|_| TransportError::Timeout("quic connect"))??;
+        let connection = match timeout(HANDSHAKE_TIMEOUT, connecting).await {
+            Err(_) => return Err(TransportError::Timeout("quic connect")),
+            Ok(Err(error)) => {
+                if pin_mismatch.load(Ordering::Acquire) {
+                    return Err(TransportError::CertificatePinMismatch);
+                }
+                return Err(TransportError::Quic(error));
+            }
+            Ok(Ok(connection)) => connection,
+        };
+        let server_fingerprint = peer_certificate_fingerprint(&connection);
 
         let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, connection.open_bi())
             .await
@@ -456,7 +512,7 @@ impl AgentSession {
             platform: platform.into(),
             pubkey: agent_key.public_base64(),
             pair_code: room.pair_code,
-            resume_token,
+            resume_token: options.resume_token,
         };
         timeout(HANDSHAKE_TIMEOUT, write_plain(&mut send, &hello))
             .await
@@ -558,11 +614,23 @@ impl AgentSession {
             sas: computed_sas,
             resume_token: issued_token,
             resumed,
+            server_fingerprint,
+            tls_pinned,
         })
     }
 
     pub fn sas(&self) -> &str {
         &self.sas
+    }
+
+    /// SHA-256 hex of the Host's leaf certificate, observed in this session.
+    pub fn server_fingerprint(&self) -> Option<&str> {
+        self.server_fingerprint.as_deref()
+    }
+
+    /// True when this connection was verified against a pinned certificate.
+    pub fn is_tls_pinned(&self) -> bool {
+        self.tls_pinned
     }
 
     /// Token to present on a later reconnect, issued by the Host approval.
@@ -895,13 +963,21 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(config)
 }
 
-fn client_config() -> Result<quinn::ClientConfig, TransportError> {
+fn client_config(
+    pinned: Option<&str>,
+) -> Result<(quinn::ClientConfig, Arc<AtomicBool>), TransportError> {
     let provider = crypto_provider();
+    let expected = pinned.map(str::to_ascii_lowercase);
+    let pin_mismatch = Arc::new(AtomicBool::new(false));
     let mut crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| TransportError::Tls(error.to_string()))?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+        .with_custom_certificate_verifier(Arc::new(PinnedCert {
+            provider,
+            expected,
+            mismatch: Arc::clone(&pin_mismatch),
+        }))
         .with_no_client_auth();
     crypto.alpn_protocols = vec![duocast_protocol::ALPN.as_bytes().to_vec()];
 
@@ -910,7 +986,7 @@ fn client_config() -> Result<quinn::ClientConfig, TransportError> {
             .map_err(|error| TransportError::Tls(error.to_string()))?,
     ));
     config.transport_config(transport_config());
-    Ok(config)
+    Ok((config, pin_mismatch))
 }
 
 #[allow(deprecated)]
@@ -921,19 +997,33 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 #[derive(Debug)]
-struct AcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
+struct PinnedCert {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    /// Lowercase SHA-256 hex; `None` accepts the first certificate (TOFU).
+    expected: Option<String>,
+    mismatch: Arc<AtomicBool>,
+}
 
-impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+impl rustls::client::danger::ServerCertVerifier for PinnedCert {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        // The session itself is authenticated by the SAS; TLS only protects
-        // the hop. Certificate pinning comes with the trusted-host work.
+        // The first connection is authenticated by the code + SAS + Host
+        // approval; later connections must present the same certificate.
+        if let Some(expected) = &self.expected {
+            let actual = sha256_hex(end_entity.as_ref());
+            if !fingerprint_matches(expected, &actual) {
+                self.mismatch.store(true, Ordering::Release);
+                return Err(rustls::Error::General(format!(
+                    "sertifikat Host tidak cocok dengan pin (dapat {actual})"
+                )));
+            }
+        }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -956,8 +1046,39 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
+}
+
+fn peer_certificate_fingerprint(connection: &quinn::Connection) -> Option<String> {
+    let identity = connection.peer_identity()?;
+    let certificates = identity.downcast_ref::<Vec<CertificateDer<'static>>>()?;
+    let leaf = certificates.first()?;
+    Some(sha256_hex(leaf.as_ref()))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn fingerprint_matches(expected: &str, actual: &str) -> bool {
+    let (expected, actual) = (expected.as_bytes(), actual.as_bytes());
+    if expected.len() != actual.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in expected.iter().zip(actual) {
+        difference |= a ^ b;
+    }
+    difference == 0
 }
 
 fn new_resume_token() -> String {
@@ -1127,6 +1248,74 @@ mod tests {
         );
         host.close();
         server.close();
+    }
+
+    #[tokio::test]
+    async fn certificate_pin_blocks_a_different_host() {
+        let (server_a, room_a) = server(true);
+        let (server_b, room_b) = server(true);
+        let addr_a = server_a.local_addr().expect("addr a");
+        let addr_b = server_b.local_addr().expect("addr b");
+
+        let (host, agent) = tokio::join!(
+            server_a.accept(),
+            AgentSession::connect(addr_a, room_a.clone(), "Laptop-Test", "windows")
+        );
+        host.expect("host a");
+        let agent = agent.expect("agent a");
+        let fingerprint = agent.server_fingerprint().expect("fingerprint").to_owned();
+        assert_eq!(fingerprint.len(), 64);
+        assert!(
+            fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        );
+        assert!(!agent.is_tls_pinned());
+        agent.close();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (host, agent) = tokio::join!(
+            server_a.accept(),
+            AgentSession::connect_with_options(
+                addr_a,
+                room_a,
+                "Laptop-Test",
+                "windows",
+                AgentConnectOptions {
+                    pinned_cert: Some(fingerprint.clone()),
+                    ..Default::default()
+                }
+            )
+        );
+        host.expect("host pinned");
+        let agent = agent.expect("pinned agent");
+        assert!(agent.is_tls_pinned());
+        assert_eq!(agent.server_fingerprint(), Some(fingerprint.as_str()));
+        agent.close();
+
+        let (_, agent_result) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(
+                server_b.accept(),
+                AgentSession::connect_with_options(
+                    addr_b,
+                    room_b,
+                    "Laptop-Test",
+                    "windows",
+                    AgentConnectOptions {
+                        pinned_cert: Some(fingerprint),
+                        ..Default::default()
+                    }
+                )
+            )
+        })
+        .await
+        .expect("pin mismatch timeout");
+        assert!(matches!(
+            agent_result,
+            Err(TransportError::CertificatePinMismatch)
+        ));
+        server_a.close();
+        server_b.close();
     }
 
     #[tokio::test]
