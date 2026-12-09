@@ -557,7 +557,7 @@ impl DuoCastApp {
                 self.agent_link_sas = None;
                 self.link_status = format!("Menyambung ke {addr}…");
                 self.toast("Mencari Host di jaringan…", ToastKind::Info);
-                // The Agent sends JPEG preview frames, so it needs the CPU
+                // The Agent sends H.264 preview frames, so it needs the CPU
                 // capture path. Restart if it was using the shared GPU path.
                 if self.capture_shared {
                     self.stop_capture();
@@ -618,7 +618,7 @@ impl DuoCastApp {
                     sequence,
                     width,
                     height,
-                    jpeg_bytes,
+                    bytes,
                 } => {
                     if let Some(frame) = self.host_link.as_ref().and_then(|link| link.take_frame())
                     {
@@ -628,8 +628,8 @@ impl DuoCastApp {
                         self.remote_frame_size = Some((frame.width, frame.height));
                         self.remote_sequence = frame.sequence;
                         self.link_status = format!(
-                            "Agent live · {width}×{height} · {:.0} KB",
-                            jpeg_bytes as f32 / 1024.0
+                            "Agent live · {width}×{height} · {}",
+                            format_frame_size(bytes)
                         );
                         tracing::debug!(sequence, width, height, "remote frame applied");
                     }
@@ -668,13 +668,11 @@ impl DuoCastApp {
                 AgentEvent::FrameSent {
                     width,
                     height,
-                    jpeg_bytes,
+                    bytes,
                     ..
                 } => {
-                    self.link_status = format!(
-                        "Mengirim {width}×{height} · {:.0} KB",
-                        jpeg_bytes as f32 / 1024.0
-                    );
+                    self.link_status =
+                        format!("Mengirim {width}×{height} · {}", format_frame_size(bytes));
                 }
                 AgentEvent::Reconnecting { attempt, delay_ms } => {
                     self.agent_link_sas = None;
@@ -1445,6 +1443,14 @@ impl eframe::App for DuoCastApp {
 
 pub fn default_agent_code() -> String {
     format_pair_code(&new_pair_code())
+}
+
+fn format_frame_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.0} KB", bytes as f32 / 1024.0)
+    }
 }
 
 fn parse_host_addr(input: &str) -> Option<SocketAddr> {

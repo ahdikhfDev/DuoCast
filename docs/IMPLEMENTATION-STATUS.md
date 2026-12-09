@@ -175,7 +175,7 @@ total             120 passed, 0 failed
 ### UI screenshots (self-captured)
 
 - [Host studio with live GPU capture](screenshots/host-live.png)
-- [Host with a live Agent link (JPEG preview)](screenshots/host-linked.png)
+- [Host with a live Agent link (H.264 preview)](screenshots/host-linked.png)
 - [Agent connected to a Host](screenshots/agent-linked.png)
 - [Zero-copy composited frame (PNG evidence)](screenshots/shared-frame.png)
 - [Captured frame (CPU fallback)](screenshots/capture-frame.png)
@@ -196,11 +196,12 @@ total             120 passed, 0 failed
 | Encrypted control channel | **Done** | length-prefixed MessagePack, ChaCha20-Poly1305 with per-direction counters |
 | Encrypted video framing | **Done** | one uni stream per frame; `VideoFrame::seal/open`, nonce + tag, replay window |
 | Session runtime | **Done** | `crates/session` turns async QUIC into pollable Host/Agent events; dedicated runtime thread per link |
-| Screen preview path | **Done (JPEG preview)** | Agent CPU capture → JPEG q75 at 15 fps → QUIC → Host decode → compositor laptop source; [host-linked.png](screenshots/host-linked.png), [agent-linked.png](screenshots/agent-linked.png) |
+| Screen preview path | **Done (H.264)** | Agent CPU capture → OpenH264 (screen-content, 4 Mbps, 15 fps) → QUIC frame envelope → Host OpenH264 decode → compositor laptop source; [host-linked.png](screenshots/host-linked.png), [agent-linked.png](screenshots/agent-linked.png) |
+| H.264 encode/decode | **Done (software)** | OpenH264 BSD-2-Clause built from source; IDR/I/P flags, SPS/PPS on the keyframe, decoder size follows the stream |
 | Auto-reconnect | **Done (backoff)** | Agent detects `CONNECTION_CLOSE`, retries 1/2/4/8/8 s with the same room/code; Host approval is repeated; test restarts the Host on the same UDP address and receives a new frame |
 | mDNS discovery | Not done | manual IP works; `_duocast._udp.local` is next |
 | Keyframe request / stats / bitrate loop | Not done | protocol messages exist, scheduler does not |
-| H.264 encode/decode | Not done | JPEG is the preview codec; the final frame envelope is already in place. Local FFmpeg has `h264_mf`, `h264_nvenc`, `h264_qsv`; GPL libx264 is present but the planned build avoids GPL |
+| Hardware H.264 (NVENC/QSV/MF) | Not done | OpenH264 software currently; local FFmpeg has `h264_mf`, `h264_nvenc`, `h264_qsv`, but no FFmpeg is linked and the GPL x264 path is avoided |
 | Relay forwarding | Not done | Phase 7 skeleton only |
 
 ### Link evidence
@@ -235,7 +236,7 @@ Host : --mode host  --host-pairing --auto-approve --auto-capture
 Agent: --mode agent --join-host 127.0.0.1:47800 --code 246810 --auto-capture
 ```
 
-Observed: Host shows `AGENT LIVE`, `LAPTOP · LIVE`, 960×540 JPEG frames, Agent shows `TERSAMBUNG`, SAS `2KWXCB`, “Mengirim 960×540 · 91 KB”. Screenshots: [host-linked.png](screenshots/host-linked.png), [agent-linked.png](screenshots/agent-linked.png).
+Observed: Host shows `AGENT LIVE`, `LAPTOP · LIVE`, 960×540 H.264 frames, Agent shows `TERSAMBUNG`, SAS `P90 97A`, and “Mengirim 960×540 · 221 B” for a P-frame. Screenshots: [host-linked.png](screenshots/host-linked.png), [agent-linked.png](screenshots/agent-linked.png).
 
 Reconnect test: `agent_reconnects_after_host_restart` starts a Host, pairs an Agent, delivers a frame, drops the Host, starts a new Host on the same UDP address with the same room, waits for the Agent’s backoff reconnect, re-approves and delivers another frame.
 
@@ -248,10 +249,10 @@ Reconnect test: `agent_reconnects_after_host_restart` starts a Host, pairs an Ag
 | Adapter LUID matching | `PowerPreference::LowPower` is a heuristic; mismatched wgpu/WGC adapters fall back to CPU | Phase 3 follow-up |
 | Window capture / DXGI fallback | Monitor WGC only, unchanged from Phase 2 | Phase 2/4 follow-up |
 | mDNS discovery, keyframe/stats loop | Manual IP/code link and Agent reconnect work; discovery and stats do not | Phase 4 |
-| H.264 encoder/decoder | JPEG preview works end-to-end; H.264 payload is not wired | Phase 4 / 6 |
+| Hardware H.264 + keyframe request loop | Software OpenH264 works; NVENC/QSV/MF and keyframe requests are not wired | Phase 4 / 6 |
 | Relay forwarding across NAT | Skeleton only | Phase 7 |
 | Opus transport, jitter buffer, clock sync, mixer DSP | Capture levels only; no encoded media or mix | Phase 5 |
-| H.264/AAC encode, RTMP fan-out, recording | UI scaffolding only | Phase 6 |
+| AAC encode, RTMP fan-out, recording | H.264 preview exists; output pipeline is UI scaffolding only | Phase 6 |
 | Relay rooms / forwarding | Skeleton refuses to run; health-check only | Phase 7 |
 | Installers, signing, notarization, auto-update | Not started | Phase 9 |
 
@@ -271,14 +272,14 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 10. **Static-screen stall** — WGC is update-driven, so a completely static desktop can deliver no frames for seconds. The current 3 s `CAPTURE_STALLED` warning may fire during normal idle use; the UI animation in the benchmark hides it. Treat "no update" as idle rather than a fault in a later pass.
 11. **TLS is accept-any** — the Agent accepts the Host's self-signed certificate because the X25519 SAS authenticates the session. Certificate pinning/trusted-host storage is still required before exposing the LAN port beyond a trusted network.
 12. **Reject flush** — a rejected handshake sleeps 100 ms so the QUIC rejection reaches the Agent before the connection closes. This is a small fix; a proper acknowledgment or connection-close frame is cleaner.
-13. **H.264 is not wired** — the QUIC frame envelope is final, but the Agent still sends a JPEG preview. The local FFmpeg has Media Foundation/NVENC/QSV encoders; the shipped build must use an LGPL-compatible path (no GPL x264).
-14. **JPEG preview is CPU-bound** — the Agent encodes JPEG q75 at 15 fps from the 960×540 CPU capture path. This is intentionally a preview; the shared GPU texture is not yet fed into the encoder. Expect higher CPU on the Agent than the Host until H.264/GPU encode lands.
+13. **H.264 is software-only** — OpenH264 encodes/decodes on the CPU. The local FFmpeg has Media Foundation/NVENC/QSV encoders, but no FFmpeg is linked; the shipped build must use an LGPL-compatible path (no GPL x264).
+14. **Agent preview is CPU-bound** — the Agent captures 960×540 RGBA and converts to YUV/H.264 at 15 fps. The shared GPU texture is not yet fed into a hardware encoder. Expect higher CPU on the Agent than the Host until GPU encode lands. OpenH264 source builds may also need nasm/cmake on the macOS/Linux CI runners.
 15. **Manual link only** — the Agent must enter the Host IP and 6-digit code. mDNS discovery is not implemented; the Host binds `0.0.0.0:47800` and Windows Firewall must allow it on a LAN.
 16. **Reconnect repeats approval** — the Agent retries 1/2/4/8/8 s, but the Host treats every connection as a new pairing, so the user must approve again. A trusted-session resume token is future work.
 
 ## Next phase — finish Phase 4
 
-1. Replace the JPEG preview with H.264 (Media Foundation / NVENC / QSV first; keep the GPL `libx264` path out of the shipped build) and feed the existing uni-stream framing.
+1. Move H.264 to a hardware encoder (Media Foundation / NVENC / QSV first; keep the GPL `libx264` path out of the shipped build) and feed the existing uni-stream framing.
 2. Add mDNS `_duocast._udp.local` discovery, keyframe requests and the stats/bitrate loop; replace repeated reconnect approval with a trusted-session resume token.
 3. Feed the Agent's GPU shared texture or a hardware encoder surface directly so preview/encode do not drop back to CPU.
 4. Add monitor hotplug/source-lost recovery while the output stays alive.

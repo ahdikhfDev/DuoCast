@@ -44,9 +44,9 @@ Aturan:
 
 - `crates/transport` sudah menjalankan QUIC (`quinn`, TLS 1.3, ALPN `duocast/1`), room code + approval, X25519 → HKDF → ChaCha20-Poly1305, control terenkripsi dan satu uni stream per frame video.
 - `crates/session` menyambungkan transport ke UI: Host mendengarkan di UDP 47800, Agent connect dengan `IP:port` + 6 digit, Host menampilkan device/SAS untuk Setujui/Tolak.
-- Jalur preview sudah hidup: capture CPU Agent → JPEG q75 15 fps → QUIC → Host decode → source laptop di compositor. Screenshot: [host-linked.png](screenshots/host-linked.png), [agent-linked.png](screenshots/agent-linked.png).
+- Jalur preview sudah hidup: capture CPU Agent → OpenH264 15 fps (4 Mbps, screen content) → QUIC → Host decode → source laptop di compositor. Screenshot: [host-linked.png](screenshots/host-linked.png), [agent-linked.png](screenshots/agent-linked.png).
 - `--transport-test` membuktikan Host + Agent di satu mesin: SAS sama, 4 KiB frame terenkripsi diterima utuh, ping kontrol terenkripsi, sekitar 4 ms di loopback.
-- H.264, mDNS, reconnect, keyframe request dan relay belum disambungkan.
+- mDNS, keyframe request, stats/bitrate loop dan relay belum disambungkan. Encode H.264 masih software (OpenH264), belum NVENC/QSV/Media Foundation.
 - Sertifikat TLS masih self-signed dan diterima Agent; autentikasi sesi saat ini bertumpu pada SAS X25519. Pinning certificate adalah hardening berikutnya.
 
 ## QUIC configuration

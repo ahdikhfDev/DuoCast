@@ -302,7 +302,7 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
             ui.add_space(4.0);
             let agent_live = app.agent_remote_live();
             let agent_subtitle = if agent_live {
-                "Agent live · JPEG preview".to_owned()
+                "Agent live · H.264".to_owned()
             } else {
                 "Menunggu koneksi Agent".to_owned()
             };
@@ -1205,7 +1205,7 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
 
                 ui.add_space(10.0);
                 ui.label(theme::muted(
-                    "Frame dikirim sebagai JPEG preview setelah Host menyetujui; encoder H.264 menyusul.",
+                    "Frame H.264 dikirim setelah Host menyetujui.",
                 ));
             });
     });

@@ -10,7 +10,7 @@ description = "Host/Agent session runtime and JPEG preview frames for DuoCast."
 duocast-core.workspace = true
 duocast-protocol.workspace = true
 duocast-transport.workspace = true
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+openh264 = "0.9"
 tokio = { version = "1", features = ["rt", "time"] }
 thiserror.workspace = true
 tracing.workspace = true

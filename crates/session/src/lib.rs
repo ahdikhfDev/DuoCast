@@ -2,8 +2,8 @@
 //!
 //! The transport crate exposes async QUIC sessions; this crate owns a small
 //! dedicated runtime per link and turns it into pollable events plus a latest
-//! remote frame. The current video payload is JPEG (preview), not H.264: it
-//! keeps the end-to-end screen path usable while the encoder lands.
+//! remote frame. The video payload is H.264 Annex B, encoded and decoded
+//! in-process with OpenH264; the QUIC frame envelope is unchanged.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,17 +17,26 @@ use duocast_protocol::VideoFlags;
 use duocast_transport::{
     AgentSession, HostRoom, HostServer, JoinRoom, PairRequest, PairingApprover, TransportError,
 };
+use openh264::OpenH264API;
+use openh264::decoder::Decoder;
+use openh264::encoder::{
+    BitRate, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, RateControlMode,
+    SpsPpsStrategy, UsageType,
+};
+use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
 
 pub const DEFAULT_BIND: &str = "0.0.0.0:47800";
 pub const TARGET_FPS: u32 = 15;
-pub const JPEG_QUALITY: u8 = 75;
+pub const VIDEO_BITRATE_BPS: u32 = 4_000_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
     #[error("transport: {0}")]
     Transport(#[from] TransportError),
-    #[error("image: {0}")]
-    Image(#[from] image::ImageError),
+    #[error("h264: {0}")]
+    H264(String),
+    #[error("frame: {0}")]
+    Frame(String),
     #[error("thread: {0}")]
     Thread(String),
 }
@@ -38,7 +47,7 @@ pub struct RemoteFrame {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub sequence: u64,
-    pub jpeg_bytes: usize,
+    pub bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -61,7 +70,7 @@ pub enum HostEvent {
         sequence: u64,
         width: u32,
         height: u32,
-        jpeg_bytes: usize,
+        bytes: usize,
     },
     Disconnected {
         reason: String,
@@ -79,7 +88,7 @@ pub enum AgentEvent {
         frame_id: u32,
         width: u32,
         height: u32,
-        jpeg_bytes: usize,
+        bytes: usize,
     },
     Reconnecting {
         attempt: usize,
@@ -283,6 +292,13 @@ async fn host_loop(
             device: session.peer().device_name.clone(),
             sas: session.sas().to_owned(),
         });
+        let mut decoder = match Decoder::new() {
+            Ok(decoder) => decoder,
+            Err(error) => {
+                let _ = events.send(HostEvent::Error(format!("decoder H.264: {error}")));
+                break;
+            }
+        };
         loop {
             if stop.load(Ordering::Acquire) {
                 session.close();
@@ -293,8 +309,17 @@ async fn host_loop(
                 _ = tokio::time::sleep(Duration::from_millis(500)) => None,
             };
             match video {
-                Some(Ok((header, payload))) => match decode_jpeg(&payload) {
-                    Ok((width, height, rgba)) => {
+                Some(Ok((header, payload))) => match decoder.decode(&payload) {
+                    Ok(Some(yuv)) => {
+                        let (width, height) = yuv.dimensions();
+                        let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height))
+                        else {
+                            let _ =
+                                events.send(HostEvent::Error("dimensi H.264 di luar batas".into()));
+                            continue;
+                        };
+                        let mut rgba = vec![0u8; width as usize * height as usize * 4];
+                        yuv.write_rgba8(&mut rgba);
                         sequence += 1;
                         let bytes = payload.len();
                         *latest.lock().unwrap_or_else(|poison| poison.into_inner()) =
@@ -303,24 +328,27 @@ async fn host_loop(
                                 height,
                                 rgba,
                                 sequence,
-                                jpeg_bytes: bytes,
+                                bytes,
                             });
                         let _ = events.send(HostEvent::Frame {
                             sequence,
                             width,
                             height,
-                            jpeg_bytes: bytes,
+                            bytes,
                         });
                         tracing::debug!(
                             frame = header.frame_id,
                             width,
                             height,
                             bytes,
-                            "remote frame decoded"
+                            "remote H.264 frame decoded"
                         );
                     }
+                    Ok(None) => {
+                        tracing::trace!(frame = header.frame_id, "H.264 decoder needs more data");
+                    }
                     Err(error) => {
-                        let _ = events.send(HostEvent::Error(error.to_string()));
+                        let _ = events.send(HostEvent::Error(format!("decode H.264: {error}")));
                     }
                 },
                 Some(Err(error)) => {
@@ -525,6 +553,13 @@ async fn run_agent_session(
     let started = Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_millis(1_000 / u64::from(TARGET_FPS)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut encoder = match new_h264_encoder() {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            let _ = events.send(AgentEvent::Error(error.to_string()));
+            return Ok(());
+        }
+    };
     let closed = session.closed();
     tokio::pin!(closed);
     loop {
@@ -544,21 +579,47 @@ async fn run_agent_session(
         else {
             continue;
         };
-        let jpeg = match encode_jpeg(&frame.rgba, frame.width, frame.height) {
-            Ok(jpeg) => jpeg,
-            Err(error) => {
-                let _ = events.send(AgentEvent::Error(error.to_string()));
-                continue;
-            }
-        };
         let (Ok(width), Ok(height)) = (u16::try_from(frame.width), u16::try_from(frame.height))
         else {
             let _ = events.send(AgentEvent::Error("frame terlalu besar".into()));
             continue;
         };
+        let (Ok(usize_width), Ok(usize_height)) =
+            (usize::try_from(frame.width), usize::try_from(frame.height))
+        else {
+            let _ = events.send(AgentEvent::Error("dimensi frame tidak valid".into()));
+            continue;
+        };
+        if usize_width % 2 != 0
+            || usize_height % 2 != 0
+            || frame.rgba.len() != usize_width * usize_height * 4
+        {
+            let _ = events.send(AgentEvent::Error(
+                "frame H.264 harus genap dan ukuran RGBA harus cocok".into(),
+            ));
+            continue;
+        }
+        let source = RgbaSliceU8::new(&frame.rgba, (usize_width, usize_height));
+        let yuv = YUVBuffer::from_rgb_source(source);
+        let encoded = match encoder.encode(&yuv) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                let _ = events.send(AgentEvent::Error(format!("encode H.264: {error}")));
+                continue;
+            }
+        };
+        let flags = if matches!(encoded.frame_type(), FrameType::IDR | FrameType::I) {
+            VideoFlags::keyframe()
+        } else {
+            VideoFlags::empty()
+        };
+        let payload = encoded.to_vec();
+        if payload.is_empty() {
+            continue;
+        }
         let timestamp_us = started.elapsed().as_micros() as u64;
         match session
-            .send_video(VideoFlags::keyframe(), width, height, timestamp_us, &jpeg)
+            .send_video(flags, width, height, timestamp_us, &payload)
             .await
         {
             Ok(frame_id) => {
@@ -566,7 +627,7 @@ async fn run_agent_session(
                     frame_id,
                     width: frame.width,
                     height: frame.height,
-                    jpeg_bytes: jpeg.len(),
+                    bytes: payload.len(),
                 });
             }
             Err(error) => return Err(error),
@@ -589,26 +650,18 @@ fn host_name() -> String {
         .unwrap_or_else(|_| "DuoCast Host".to_owned())
 }
 
-fn encode_jpeg(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, SessionError> {
-    if rgba.len() != width as usize * height as usize * 4 {
-        return Err(SessionError::Thread("ukuran RGBA tidak cocok".into()));
-    }
-    let rgb: Vec<u8> = rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-        .collect();
-    let mut out = Vec::new();
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
-    encoder.encode(&rgb, width, height, image::ExtendedColorType::Rgb8)?;
-    Ok(out)
-}
-
-fn decode_jpeg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), SessionError> {
-    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)?;
-    let rgba = image.to_rgba8();
-    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+fn new_h264_encoder() -> Result<Encoder, SessionError> {
+    let config = EncoderConfig::new()
+        .usage_type(UsageType::ScreenContentRealTime)
+        .bitrate(BitRate::from_bps(VIDEO_BITRATE_BPS))
+        .max_frame_rate(FrameRate::from_hz(TARGET_FPS as f32))
+        .rate_control_mode(RateControlMode::Bitrate)
+        .skip_frames(true)
+        .intra_frame_period(IntraFramePeriod::from_num_frames(TARGET_FPS * 2))
+        .sps_pps_strategy(SpsPpsStrategy::ConstantId)
+        .num_threads(2);
+    Encoder::with_api_config(OpenH264API::from_source(), config)
+        .map_err(|error| SessionError::H264(error.to_string()))
 }
 
 #[cfg(test)]
@@ -665,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn host_and_agent_send_a_jpeg_frame() {
+    fn host_and_agent_send_an_h264_frame() {
         let host = HostLink::start("127.0.0.1:0".parse().unwrap()).expect("host");
         let listening = wait_host(&host, Duration::from_secs(3), |event| {
             matches!(event, HostEvent::Listening { .. })
@@ -706,14 +759,14 @@ mod tests {
         let HostEvent::Frame {
             width,
             height,
-            jpeg_bytes,
+            bytes,
             ..
         } = frame_event
         else {
             unreachable!()
         };
         assert_eq!((width, height), (96, 54));
-        assert!(jpeg_bytes > 0);
+        assert!(bytes > 0);
         let frame = host.take_frame().expect("frame");
         assert_eq!((frame.width, frame.height), (96, 54));
         assert_eq!(frame.rgba.len(), 96 * 54 * 4);
@@ -754,7 +807,7 @@ mod tests {
         wait_agent(&agent, Duration::from_secs(3), |event| {
             matches!(event, AgentEvent::Connected { .. })
         });
-        agent.submit_frame(48, 27, gradient(48, 27));
+        agent.submit_frame(96, 54, gradient(96, 54));
         wait_host(&host, Duration::from_secs(3), |event| {
             matches!(event, HostEvent::Frame { .. })
         });
@@ -795,14 +848,14 @@ mod tests {
         wait_agent(&agent, Duration::from_secs(5), |event| {
             matches!(event, AgentEvent::Connected { .. })
         });
-        agent.submit_frame(32, 18, gradient(32, 18));
+        agent.submit_frame(96, 54, gradient(96, 54));
         let frame = wait_host(&host2, Duration::from_secs(3), |event| {
             matches!(event, HostEvent::Frame { .. })
         });
         let HostEvent::Frame { width, height, .. } = frame else {
             unreachable!()
         };
-        assert_eq!((width, height), (32, 18));
+        assert_eq!((width, height), (96, 54));
     }
 
     #[test]
