@@ -1,5 +1,7 @@
 # 08 — Encoding & Streaming Outputs
 
+> Status (2026-12-09): `crates/output` implements the first video-only slice: FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin and FLV mux. `--output-test` verified 60 frames at 1920×1080@30. AAC, RTMP publishing, fan-out, reconnects, recording and UI Go Live are not wired yet.
+
 ## Goal
 
 Satu komposisi video + satu mix audio di-encode sekali, lalu dikirim ke sampai tiga tujuan RTMP sekaligus dengan status dan pemulihan per tujuan.

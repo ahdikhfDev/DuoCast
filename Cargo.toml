@@ -7,6 +7,7 @@ members = [
     "crates/compositor",
     "crates/audio",
     "crates/core",
+    "crates/output",
     "crates/protocol",
     "crates/session",
     "crates/transport",
@@ -25,6 +26,7 @@ duocast-capture = { path = "crates/capture" }
 duocast-compositor = { path = "crates/compositor" }
 duocast-core = { path = "crates/core" }
 duocast-audio = { path = "crates/audio" }
+duocast-output = { path = "crates/output" }
 duocast-protocol = { path = "crates/protocol" }
 duocast-session = { path = "crates/session" }
 duocast-storage = { path = "crates/storage" }

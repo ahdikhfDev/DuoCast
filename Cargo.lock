@@ -1188,6 +1188,7 @@ dependencies = [
  "duocast-capture",
  "duocast-compositor",
  "duocast-core",
+ "duocast-output",
  "duocast-protocol",
  "duocast-session",
  "duocast-storage",
@@ -1250,6 +1251,14 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "duocast-output"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

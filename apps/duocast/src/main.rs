@@ -30,6 +30,7 @@ use duocast_core::paths::AppPaths;
 use duocast_core::scene::Scene;
 use duocast_core::state::AppMode;
 use duocast_core::test_pattern::{TestPattern, TestTone, peak_level};
+use duocast_output::{OutputTarget, Publisher, VideoSettings};
 use duocast_protocol::{
     ReplayWindow,
     control::{ControlMessage, decode_frame, encode_frame},
@@ -106,6 +107,19 @@ fn run() -> anyhow::Result<()> {
             .unwrap_or(false)
         {
             anyhow::bail!("tidak ada Host DuoCast ditemukan di LAN");
+        }
+        return Ok(());
+    }
+
+    if cli.output_test {
+        let report = output_test(&cli)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("output test gagal: FLV/H.264 tidak valid");
         }
         return Ok(());
     }
@@ -571,6 +585,74 @@ fn capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
 /// that a self-capture screenshot produces.
 /// End-to-end QUIC check: Host + Agent in one process, pairing approval,
 /// encrypted control and one encrypted video frame.
+fn output_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    let path = cli.output_test_save.clone();
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    let settings = VideoSettings {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        bitrate_kbps: 6_000,
+    };
+    let mut publisher = Publisher::start(settings.clone(), OutputTarget::File(path.clone()))?;
+    let encoder = publisher.encoder().to_owned();
+    let mut pattern = TestPattern::new(settings.width, settings.height);
+    let frames = settings.fps * 2;
+    for index in 0..frames {
+        let time = Duration::from_secs_f64(f64::from(index) / f64::from(settings.fps));
+        let rgba = pattern.render(time);
+        publisher.push_frame(rgba)?;
+    }
+    publisher.finish()?;
+
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-count_frames",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height,nb_read_frames",
+            "-of",
+            "json",
+        ])
+        .arg(&path)
+        .output()?;
+    if !probe.status.success() {
+        anyhow::bail!(
+            "ffprobe gagal: {}",
+            String::from_utf8_lossy(&probe.stderr).trim()
+        );
+    }
+    let report: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+    let stream = &report["streams"][0];
+    let codec = stream["codec_name"].as_str().unwrap_or("");
+    let width = stream["width"].as_u64().unwrap_or(0);
+    let height = stream["height"].as_u64().unwrap_or(0);
+    let read_frames = stream["nb_read_frames"]
+        .as_str()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+
+    Ok(serde_json::json!({
+        "ok": codec == "h264"
+            && width == u64::from(settings.width)
+            && height == u64::from(settings.height)
+            && read_frames >= u64::from(frames) - 5,
+        "encoder": encoder,
+        "codec": codec,
+        "width": width,
+        "height": height,
+        "frames": read_frames,
+        "bytes": size,
+        "file": path.display().to_string(),
+    }))
+}
+
 fn audio_restart_test() -> anyhow::Result<serde_json::Value> {
     let mut engine = CaptureEngine::start(0, true, true)
         .map_err(|error| anyhow::anyhow!("capture start: {error}"))?;

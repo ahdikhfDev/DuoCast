@@ -1,0 +1,11 @@
+[package]
+name = "duocast-output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "H.264 output/RTMP pipeline primitives for DuoCast Phase 6."
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true

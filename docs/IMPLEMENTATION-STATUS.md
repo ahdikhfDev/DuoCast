@@ -1,6 +1,6 @@
 # DuoCast — Implementation Status
 
-**Baseline:** Phase 0-4 complete except hardware H.264/two-machine LAN; Phase 5 mixer core started (2026-12-09)
+**Baseline:** Phase 0–5 core complete (except clap/beep and physical audio swap); Phase 6 output pipeline started (2026-12-09)
 **Build verified:** Windows 11 x86_64, Rust 1.100.1, GNU/MinGW local toolchain
 **Scope:** Windows screen/audio capture, GPU-composited program canvas, live preview and live meters, plus a QUIC pairing/transport core. UI wiring, codecs and RTMP output are still future work.
 
@@ -160,16 +160,17 @@ On this machine the GNU toolchain override is required because `rust-toolchain.t
 
 ```text
 duocast             3 passed
-duocast-capture     8 passed (video, meters, PCM decode)
+duocast-capture     8 passed (video, meters, PCM decode, resampler input)
 duocast-compositor  7 passed (4 of them read pixels back from a real GPU)
 duocast-core       56 passed
 duocast-protocol   30 passed
 duocast-storage    12 passed
+duocast-output      2 passed (hardware encoder selection)
 duocast-transport  10 passed (QUIC, expiry, rate limit, resume token, certificate pin, audio datagram)
 duocast-session     9 passed (H.264 link, keyframe, RTT/stats, adaptive bitrate, resume, pin fallback, Opus audio, clock offset, Host-restart reconnect)
 duocast-audio      18 passed (gain, mix/limit, mute fade, sine RMS, WAV, Opus, PLC, jitter, clock, drift, resampler)
 duocast-ui          2 passed (monitor hotplug selection)
-total             155 passed, 0 failed
+total             157 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -290,7 +291,17 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | Drift correction | **Done (sample-slip)** | `MixClock` keeps the laptop handoff queue near 20 ms with a 5 ms deadband; one frame is repeated when shallow and up to 10 ms dropped when deep. Tests: `drift_controller_drops_a_deep_laptop_queue`, `drift_controller_repeats_a_shallow_laptop_queue`. No timestamp-based resampling yet. |
 | Clock offset + video delay | **Partial** | Ping/Pong derives the Agent-minus-Host clock offset. Video frames are held 60 ms and popped by `HostLink::take_frame()`; `av_skew_us()` adds that delay to the measured arrival skew. Loopback: AV -70 ms before the delay, -5 ms after ([host-av.png](screenshots/host-av.png), [host-sync.png](screenshots/host-sync.png)). The clap/beep acceptance test is not done. |
 | Three-channel mix with the laptop over QUIC | **Done** | Mic + PC + Opus laptop are mixed in `MixClock`; live screenshot shows the laptop channel. |
-| A/V sync <80 ms | Not done | Depends on audio timestamps and the clock mapping. |
+
+## Phase 6 - Outputs and recording (in progress)
+
+| DoD item | Status | Evidence |
+|---|---|---|
+| Hardware H.264 encode | **Partial (output)** | `duocast-output` runs FFmpeg as a sidecar and selects `h264_mf`/`h264_qsv`/`h264_nvenc` (no x264). `--output-test` pushed 60 RGBA frames at 1920×1080@30 through `h264_mf` into FLV: H.264, 60 frames, 117,903 bytes in ~0.6 s. The Agent preview still uses OpenH264. |
+| RTMP publish | Not done | The target accepts `rtmp://` URLs, but only a local FLV file is tested; no platform stream key. |
+| Audio AAC + mux | Not done | The output is video-only. |
+| 3-output fan-out + status/reconnect | Not done | Needs the publisher/status layer. |
+| Recording MKV/MP4 + disk checks | Not done | |
+| Session stats/history | Partial | SQLite tables exist; output sessions are not recorded yet. |
 
 ## What is deliberately not done
 
@@ -331,19 +342,22 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 16. **Trusted resume is process-scoped** — a matching token skips the approval dialog and the expired code window, but only while the same Host process runs. A Host restart clears the token and the Agent falls back to the 6-digit code + approval. The token lives only in Agent memory, so an Agent restart also requires approval. Rate-limit blocks are per Host process and reset on restart.
 17. **Adaptive bitrate is heuristic** — it reacts to RTT, fps and the Agent's reported send bitrate, not measured packet loss or an explicit bandwidth probe, and it recreates the OpenH264 encoder on each change. Validate the policy on a real two-machine LAN before trusting the numbers.
 18. **Audio capture is Windows-only and partially validated** — WASAPI auto-convert provides f32 stereo 48 kHz, and the two-second ring test captured 91,680 system frames (played tone) and 77,280 mic frames (silent). Non-48 kHz formats now go through a linear resampler; audio hotplug restarts the audio threads when the default endpoint changes, but a physical device swap is untested. Opus, QUIC datagrams, jitter, gap PLC and the live Agent→Host mixer are validated (`--audio-link-test`, `agent_sends_opus_audio_to_host`, host-clock.png); the mix is clock-paced and sample-slip drift-corrected. Ping/Pong maps the Agent clock, video is held 60 ms, and the estimated A/V skew is -5 ms on loopback, but the clap/beep validation is not done; packet-loss injection is also not tested end-to-end.
+19. **FFmpeg is a sidecar dependency** — the output pipeline needs an external FFmpeg with `h264_mf`/`h264_qsv`/`h264_nvenc`. This lab used `C:\Users\ahdik\.local\bin\ffmpeg.exe`; a shipped build must bundle an LGPL build with notices/source offer or link FFmpeg/Media Foundation. No GPL x264 is selected.
+20. **Output is not wired to the UI** — the publisher only runs in `--output-test`; program-texture readback, Go Live/record buttons, AAC audio, RTMP and fan-out are pending.
 
-## Next phase — finish Phase 4
+## Next — Phase 6 outputs
 
-1. Move H.264 to a hardware encoder (Media Foundation / NVENC / QSV first; keep the GPL `libx264` path out of the shipped build) and feed the existing uni-stream framing.
-2. Record a real two-machine LAN run (latency p95, loss, and bitrate behavior) before calling the Phase 4 DoD met.
-3. Feed the Agent's GPU shared texture or a hardware encoder surface directly so preview/encode do not drop back to CPU.
-4. Physically test monitor unplug/replug and source-lost recovery while the Agent link stays up.
-5. Keep the test-pattern and WASAPI paths for deterministic CI.
-6. Optional Phase 3 follow-up: match the Vulkan and D3D11 adapters by LUID and/or add a DX12 import so zero-copy is not Vulkan-only.
-7. Optional Phase 3 follow-up: record a real game/video benchmark before making a 1080p60 claim.
+1. Feed the 1920×1080 program texture + `MixClock` output into `duocast-output` at 30 fps (GPU readback).
+2. Encode AAC and mux it with H.264; verify a video+audio FLV.
+3. Wire RTMP destinations (keys in the keychain) + Go Live, 3-output fan-out, per-output status and reconnect.
+4. Add recording MKV/MP4, disk checks and session stats.
+5. Bundle or link an LGPL FFmpeg build; remove the PATH dependency.
+6. Hardware H.264 for the Agent preview remains separate (OpenH264 software today).
 
-## Phase 5 next
+## Validation remaining
 
 1. Validate A/V sync with a clap/beep test; the 60 ms video presentation delay is in place and estimated skew is -5 ms on loopback.
-2. Physically test an audio device swap/fallback (the restart path is covered by `--audio-restart-test`).
-3. Optional: replace the linear resampler with sinc/rubato if quality demands it.
+2. Physically test an audio device swap/fallback and monitor unplug/replug.
+3. Run a real two-machine LAN test (latency p95, loss, audio/video behavior).
+4. Run the GitHub CI matrix on Windows/macOS/Linux; local builds use GNU/MinGW.
+5. Optional: replace the linear resampler with sinc/rubato if quality demands it.

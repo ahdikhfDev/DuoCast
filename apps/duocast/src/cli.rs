@@ -130,6 +130,14 @@ pub struct Cli {
     #[arg(long)]
     pub audio_restart_test: bool,
 
+    /// Phase 6 check: hardware H.264 encode + FLV mux via FFmpeg.
+    #[arg(long)]
+    pub output_test: bool,
+
+    /// Output file for --output-test.
+    #[arg(long, value_name = "FLV", default_value = "./tmp/output-test.flv")]
+    pub output_test_save: PathBuf,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,
