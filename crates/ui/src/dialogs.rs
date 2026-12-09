@@ -340,12 +340,26 @@ pub fn diagnostics_window(app: &mut DuoCastApp, ctx: &egui::Context) {
     let mut open = app.show_diagnostics;
     let mut refresh = false;
     let mut copy = false;
+    let sessions = app
+        .db
+        .as_ref()
+        .and_then(|db| db.recent_sessions(8).ok())
+        .unwrap_or_default();
+    let events = sessions
+        .first()
+        .and_then(|session| {
+            app.db
+                .as_ref()
+                .and_then(|db| db.recent_events(session.id, 5).ok())
+        })
+        .unwrap_or_default();
     egui::Window::new("Diagnostik")
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
         .default_width(640.0)
         .default_height(560.0)
+        .vscroll(true)
         .frame(
             egui::Frame::NONE
                 .fill(theme::PANEL)
@@ -373,7 +387,7 @@ pub fn diagnostics_window(app: &mut DuoCastApp, ctx: &egui::Context) {
                 egui::TextEdit::multiline(&mut app.diagnostics.report.clone())
                     .font(egui::TextStyle::Monospace)
                     .desired_width(f32::INFINITY)
-                    .desired_rows(11)
+                    .desired_rows(8)
                     .interactive(false),
             );
             ui.add_space(8.0);
@@ -382,9 +396,47 @@ pub fn diagnostics_window(app: &mut DuoCastApp, ctx: &egui::Context) {
                 egui::TextEdit::multiline(&mut app.diagnostics.log_tail.clone())
                     .font(egui::TextStyle::Monospace)
                     .desired_width(f32::INFINITY)
-                    .desired_rows(12)
+                    .desired_rows(6)
                     .interactive(false),
             );
+            ui.add_space(8.0);
+            ui.label(theme::heading("Riwayat sesi"));
+            if sessions.is_empty() {
+                ui.label(theme::muted(
+                    "Belum ada sesi. Riwayat muncul setelah Go Live dijalankan.",
+                ));
+            } else {
+                egui::Grid::new("session_history")
+                    .num_columns(6)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for header in ["Mulai (UTC)", "Durasi", "FPS", "Bitrate", "Drop", "Error"] {
+                            ui.label(theme::muted(header));
+                        }
+                        ui.end_row();
+                        for session in &sessions {
+                            ui.label(theme::small(format_unix_ts(session.started_at)));
+                            ui.label(theme::small(format!("{} s", session.duration_s)));
+                            ui.label(theme::small(format!("{:.1}", session.avg_fps)));
+                            ui.label(theme::small(format!("{} kbps", session.avg_bitrate)));
+                            ui.label(theme::small(session.dropped_frames.to_string()));
+                            ui.label(theme::small(session.output_errors.to_string()));
+                            ui.end_row();
+                        }
+                    });
+                if !events.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(theme::muted("Event sesi terakhir:"));
+                    for event in &events {
+                        ui.label(theme::small(format!(
+                            "{}  {}  {}",
+                            format_unix_ts(event.ts),
+                            event.code,
+                            event.message
+                        )));
+                    }
+                }
+            }
         });
 
     if refresh {
@@ -724,6 +776,37 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Unix seconds to a compact UTC timestamp for the session history table.
+fn format_unix_ts(ts: i64) -> String {
+    let days = ts.div_euclid(86_400);
+    let seconds = ts.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        seconds / 3_600,
+        (seconds / 60) % 60,
+        seconds % 60
+    )
+}
+
+/// Howard Hinnant's civil-from-days algorithm (UTC, proleptic Gregorian).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        if month <= 2 { year + 1 } else { year },
+        month as u32,
+        day as u32,
+    )
+}
+
 pub fn preview_window(app: &mut DuoCastApp, ctx: &egui::Context) {
     if !app.show_preview {
         return;
@@ -779,5 +862,16 @@ pub fn preview_window(app: &mut DuoCastApp, ctx: &egui::Context) {
         });
     if !open {
         app.show_preview = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_unix_time_in_utc() {
+        assert_eq!(format_unix_ts(0), "1970-01-01 00:00:00");
+        assert_eq!(format_unix_ts(1_700_000_000), "2023-11-14 22:13:20");
     }
 }

@@ -169,8 +169,8 @@ duocast-output      7 passed (hardware encoder selection, container mapping, tee
 duocast-transport  10 passed (QUIC, expiry, rate limit, resume token, certificate pin, audio datagram)
 duocast-session     9 passed (H.264 link, keyframe, RTT/stats, adaptive bitrate, resume, pin fallback, Opus audio, clock offset, Host-restart reconnect)
 duocast-audio      18 passed (gain, mix/limit, mute fade, sine RMS, WAV, Opus, PLC, jitter, clock, drift, resampler)
-duocast-ui          2 passed (monitor hotplug selection)
-total             162 passed, 0 failed
+duocast-ui          3 passed (monitor hotplug selection, UTC session timestamp)
+total             163 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -301,7 +301,7 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | Audio AAC + mux | **Done (file + UI)** | `Publisher::start_with_audio` feeds 48 kHz stereo f32 over a loopback TCP input; FFmpeg encodes AAC 160 kbps and muxes it with H.264. `--output-test` produces H.264 + AAC; `--program-test` produced 2 s of 48 kHz stereo AAC; UI Go Live recorded 54 video frames + 48 kHz stereo AAC. In shared mode the same AAC packets go to all tee slaves. |
 | 3-output fan-out + status/reconnect | **Partial** | `LiveSession` uses FFmpeg tee for 2-4 endpoints: one H.264/AAC encode, RTMP slaves with `onfail=ignore`, 2-frame queue, per-output status rows, session-level reconnect with 1-15 s backoff (5 attempts). Verified with three byte-identical files and with three loopback RTMP listeners (60 frames each). A failed RTMP slave is detected from the tee log and gets its own recovery publisher (a second encode only for that output); the healthy outputs stay on the shared encode. `--recovery-test` killed one listener mid-stream and restarted it: the healthy output kept 210 frames, the recovered one received 150 frames. A single endpoint keeps the independent publisher. Shared sessions that include a recording still do not retry the whole tee automatically (a restart would truncate the file). |
 | Recording MKV/MP4 + disk checks | **Partial** | Container follows the extension: `.mkv` -> matroska, `.mp4` -> mp4, `.flv` -> flv. UI Go Live wrote a 0.92 s 1920x1080@60 MKV (54 frames, AAC 48 kHz stereo, 75,521 bytes). Before recording, Windows free-space is checked: <5 GB adds a warning, <500 MB skips recording. In shared tee mode every slave uses `onfail=ignore`, so a failed/broken recording is flagged while the other outputs keep running (`--output-fail-test`: 30 frames to the healthy file, broken slave flagged). Tee-mode MP4 skips faststart; runtime disk-full recovery and fragmented MP4 are not implemented. |
-| Session stats/history | **Done (basic)** | Go Live calls `start_session` on success and `finish_session` on Stop or window close (Drop finalizes the recording). `avg_fps`, target bitrate, dropped frames and output errors are stored; each output error is logged as a `session_events` row. A UI history screen is not built yet. |
+| Session stats/history | **Done (basic)** | Go Live calls `start_session` on success and `finish_session` on Stop or window close (Drop finalizes the recording). `avg_fps`, target bitrate, dropped frames and output errors are stored; each output error is logged as a `session_events` row. Diagnostics now shows the last 8 sessions and the latest session events (the window scrolls). |
 
 ### Program output evidence
 
