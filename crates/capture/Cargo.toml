@@ -7,6 +7,7 @@ license.workspace = true
 description = "Windows screen/audio capture for DuoCast Phase 2."
 
 [dependencies]
+duocast-audio.workspace = true
 duocast-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

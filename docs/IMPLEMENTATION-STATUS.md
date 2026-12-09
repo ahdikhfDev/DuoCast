@@ -167,9 +167,9 @@ duocast-protocol   30 passed
 duocast-storage    12 passed
 duocast-transport  10 passed (QUIC, expiry, rate limit, resume token, certificate pin, audio datagram)
 duocast-session     8 passed (H.264 link, keyframe, RTT/stats, adaptive bitrate, resume, pin fallback, Opus audio, Host-restart reconnect)
-duocast-audio      14 passed (gain, mix/limit, mute fade, sine RMS, WAV, Opus, PLC, jitter, clock)
+duocast-audio      18 passed (gain, mix/limit, mute fade, sine RMS, WAV, Opus, PLC, jitter, clock, drift, resampler)
 duocast-ui          2 passed (monitor hotplug selection)
-total             150 passed, 0 failed
+total             154 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -279,15 +279,16 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | Mixer core | **Done** | New `duocast-audio` crate: 3-channel interleaved stereo f32 at 48 kHz, dB gain, 20 ms gain/mute fade, -1 dBFS ceiling limiter, peak/RMS and a PCM16 WAV writer. The limiter is a hard clamp for now (lookahead is future work). |
 | PCM capture + ring buffer | **Done** | WASAPI asks Windows for f32 stereo 48 kHz with `AUTOCONVERTPCM`; each capture thread pushes into a 2-second ring. The mix test captured 91,680 system frames and 77,280 mic frames in 2 s, mixed peak 0.241, RMS 0.066, and wrote a 378,284-byte WAV. The mic was silent (peak 0) on this machine. Tests: 16-bit/float/mono decode, wrong-rate rejection. |
 | Deterministic mix check | **Done** | `cargo run -p duocast -- --audio-mix-test --audio-mix-save ./tmp/audio-mix.wav` mixes 440 Hz mic + 880 Hz PC at -6 dB: peak 0.643, RMS 0.203, 96,044-byte WAV. |
-| Resampler for non-48 kHz devices | Not done | The auto-convert path covers normal Windows devices; a non-convertible mix format currently falls back to meters only. |
+| Resampler for non-48 kHz devices | **Done (linear)** | `StereoResampler` keeps phase/previous frame across blocks and converts any input rate to 48 kHz. WASAPI decodes the native rate and resamples before the PCM ring; 44.1 kHz test resampled 1 s to within 200 frames of 48,000 with peak 0.5. Rubato/sinc quality is future work. |
 | Opus encode/decode | **Done** | `opus-pure` (BSD-3, pure Rust) wrapper in `duocast-audio`: 48 kHz stereo, 20 ms / 960-sample frames, 128 kbps target. `--audio-opus-test` round-tripped 1 s of a 1 kHz tone: 50 packets, 16,370 bytes = 130.96 kbps, decoded peak 0.504, RMS 0.352. |
 | Audio transport envelope | **Done** | Encrypted `AudioPacket` over QUIC datagrams (`send_audio`/`recv_audio`, audio replay window, `recv_media`). `--audio-link-test` sent 50 Opus packets through real QUIC: 50 received, 0 gaps, 130.96 kbps, decoded RMS 0.352. |
-| Jitter buffer | **Done (core)** | Sequence-ordered buffer with 60 ms startup depth, late/duplicate drop and gap skipping. Tests: out-of-order startup, lost packet, late/duplicate/excess frames. Clock-paced playback and PLC are next. |
-| Live UI audio | **Done (no clock)** | Agent UI sends captured system PCM to `AgentLink`; the async loop encodes 20 ms Opus frames at 50 Hz with sample-clock timestamps. Host `recv_media` decodes through the jitter buffer and exposes `audio_level`/`take_audio_pcm`; the Host mixer consumes mic + PC + laptop per UI frame. Evidence: [host-audio2.png](screenshots/host-audio2.png) shows `laptop audio -18 dB · mix -19 dB`. Test: `agent_sends_opus_audio_to_host`. |
+| Jitter buffer | **Done (core)** | Sequence-ordered buffer with 60 ms startup depth, late/duplicate drop and gap skipping. Tests: out-of-order startup, lost packet, late/duplicate/excess frames. |
+| Live UI audio | **Done** | Agent UI sends captured system PCM to `AgentLink`; the async loop encodes 20 ms Opus frames at 50 Hz with sample-clock timestamps. Host `recv_media` decodes through the jitter buffer and exposes `audio_level`/`take_audio_pcm`; the Host mixer includes mic + PC + laptop. Evidence: [host-clock.png](screenshots/host-clock.png) shows `laptop audio -15 dB · mix -20 dB`. Test: `agent_sends_opus_audio_to_host`. |
 | Packet-loss concealment | **Done (gap PLC)** | Opus PLC decodes an empty packet to a 20 ms concealed frame. `HostLink` tracks audio sequence numbers, feeds gaps (capped at 5 frames) to PLC and counts `audio_plc_frames`. Test: `opus_plc_produces_a_frame_after_loss`. End-to-end packet-loss injection is not automated. |
 | Clock-paced playback | **Done (10 ms blocks)** | `MixClock` advances on a monotonic clock and mixes exactly 480 stereo frames per 10 ms, catching up up to 5 blocks per UI frame. Short input queues are silence-padded and counted; excess queues are capped at 2 s. Tests: `mixes_exact_blocks_on_the_clock`, `catches_up_and_pads_underruns`, `drops_excess_input_instead_of_growing_forever`. Evidence: [host-clock.png](screenshots/host-clock.png) shows `laptop audio -15 dB · mix -20 dB`. |
-| Drift correction + A/V sync | Not done | Queue caps and silence padding exist, but there is no timestamp-based resampling or measured A/V offset. |
-| Three-channel mix with the laptop over QUIC | Not done | Mixer is ready; laptop source is missing. |
+| Drift correction | **Done (sample-slip)** | `MixClock` keeps the laptop handoff queue near 20 ms with a 5 ms deadband; one frame is repeated when shallow and up to 10 ms dropped when deep. Tests: `drift_controller_drops_a_deep_laptop_queue`, `drift_controller_repeats_a_shallow_laptop_queue`. No timestamp-based resampling yet. |
+| A/V sync | Not done | Audio timestamps are not mapped to the Host clock and the offset is not measured. |
+| Three-channel mix with the laptop over QUIC | **Done** | Mic + PC + Opus laptop are mixed in `MixClock`; live screenshot shows the laptop channel. |
 | A/V sync <80 ms | Not done | Depends on audio timestamps and the clock mapping. |
 
 ## What is deliberately not done
@@ -328,7 +329,7 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 15. **Discovery depends on multicast** — mDNS needs UDP 5353 multicast; public Wi-Fi/VLANs may block it. Manual `IP + code` remains the fallback. The Host binds `0.0.0.0:47800` and Windows Firewall must allow both mDNS and the QUIC port.
 16. **Trusted resume is process-scoped** — a matching token skips the approval dialog and the expired code window, but only while the same Host process runs. A Host restart clears the token and the Agent falls back to the 6-digit code + approval. The token lives only in Agent memory, so an Agent restart also requires approval. Rate-limit blocks are per Host process and reset on restart.
 17. **Adaptive bitrate is heuristic** — it reacts to RTT, fps and the Agent's reported send bitrate, not measured packet loss or an explicit bandwidth probe, and it recreates the OpenH264 encoder on each change. Validate the policy on a real two-machine LAN before trusting the numbers.
-18. **Audio capture is Windows-only and partially validated** — WASAPI auto-convert provides f32 stereo 48 kHz, and the two-second ring test captured 91,680 system frames (played tone) and 77,280 mic frames (silent). Non-convertible/non-48 kHz formats still fall back to meters only; resampling and device hotplug are missing. Opus, QUIC datagrams, jitter, gap PLC and the live Agent→Host mixer are validated (`--audio-link-test`, `agent_sends_opus_audio_to_host`, host-audio2.png), and the mix is now clock-paced in 10 ms blocks. Timestamp-based drift correction and A/V sync are not implemented, and packet-loss injection is not tested end-to-end.
+18. **Audio capture is Windows-only and partially validated** — WASAPI auto-convert provides f32 stereo 48 kHz, and the two-second ring test captured 91,680 system frames (played tone) and 77,280 mic frames (silent). Non-48 kHz formats now go through a linear resampler; device hotplug is still missing. Opus, QUIC datagrams, jitter, gap PLC and the live Agent→Host mixer are validated (`--audio-link-test`, `agent_sends_opus_audio_to_host`, host-clock.png); the mix is clock-paced and sample-slip drift-corrected. Timestamp-based A/V sync is not implemented, and packet-loss injection is not tested end-to-end.
 
 ## Next phase — finish Phase 4
 
@@ -342,6 +343,6 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 
 ## Phase 5 next
 
-1. Add a resampler fallback for devices that cannot auto-convert to 48 kHz.
-2. Add timestamp-based drift correction; the clock-paced 10 ms mixer is done.
-3. Map audio timestamps to the Host clock and measure A/V sync (target <80 ms p95).
+1. Map audio timestamps to the Host clock and measure A/V sync (target <80 ms p95).
+2. Add audio device hotplug/fallback for endpoint changes.
+3. Optional: replace the linear resampler with sinc/rubato if quality demands it.

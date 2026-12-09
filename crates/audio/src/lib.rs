@@ -8,10 +8,12 @@
 pub mod jitter;
 pub mod mix_clock;
 pub mod opus;
+pub mod resampler;
 
 pub use jitter::{JITTER_MAX_FRAMES, JITTER_TARGET_FRAMES, JitterBuffer};
 pub use mix_clock::{MIX_BLOCK_FRAMES, MixClock};
 pub use opus::{OPUS_BITRATE_BPS, OPUS_FRAME_MS, OPUS_FRAME_SAMPLES, OpusCodec, OpusError};
+pub use resampler::StereoResampler;
 
 /// Internal sample rate for the mix.
 pub const SAMPLE_RATE: u32 = 48_000;

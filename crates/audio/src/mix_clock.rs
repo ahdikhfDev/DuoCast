@@ -15,6 +15,10 @@ pub const MIX_BLOCK_FRAMES: usize = SAMPLE_RATE as usize / 100;
 const BLOCK_SAMPLES: usize = MIX_BLOCK_FRAMES * CHANNELS;
 const MAX_CATCHUP_BLOCKS: u32 = 5;
 const MAX_QUEUE_SAMPLES: usize = SAMPLE_RATE as usize * CHANNELS * 2;
+/// Handoff target for the remote laptop PCM: 20 ms.
+const LAPTOP_TARGET_FRAMES: usize = SAMPLE_RATE as usize / 50;
+/// Do not correct inside this 5 ms deadband.
+const LAPTOP_DEADBAND_FRAMES: usize = SAMPLE_RATE as usize / 200;
 
 /// Clock-paced three-channel mixer.
 pub struct MixClock {
@@ -31,6 +35,8 @@ pub struct MixClock {
     last_tick: Instant,
     underruns: u64,
     dropped_samples: u64,
+    drift_drops: u64,
+    drift_inserts: u64,
 }
 
 impl MixClock {
@@ -49,6 +55,8 @@ impl MixClock {
             last_tick: now,
             underruns: 0,
             dropped_samples: 0,
+            drift_drops: 0,
+            drift_inserts: 0,
         }
     }
 
@@ -85,6 +93,7 @@ impl MixClock {
     }
 
     fn mix_block(&mut self) {
+        self.regulate_laptop();
         let mut underrun = false;
         underrun |= fill_from(&mut self.mic, &mut self.mic_block);
         underrun |= fill_from(&mut self.pc, &mut self.pc_block);
@@ -100,6 +109,26 @@ impl MixClock {
         );
         self.levels = levels.mix;
         self.out.extend(self.out_block.iter().copied());
+    }
+
+    /// Keep the decoded laptop handoff queue near 20 ms. A source clock that
+    /// runs slightly fast/slow shows up as queue growth/shrink; one frame is
+    /// dropped or repeated at a time so the correction is inaudible.
+    fn regulate_laptop(&mut self) {
+        let depth = self.laptop.len() / CHANNELS;
+        if depth > LAPTOP_TARGET_FRAMES + LAPTOP_DEADBAND_FRAMES {
+            let drop_frames = (depth - LAPTOP_TARGET_FRAMES).min(MIX_BLOCK_FRAMES);
+            let _ = self.laptop.drain(..drop_frames * CHANNELS);
+            self.drift_drops += drop_frames as u64;
+        } else if depth + LAPTOP_DEADBAND_FRAMES < LAPTOP_TARGET_FRAMES
+            && self.laptop.len() >= CHANNELS
+        {
+            let left = self.laptop[0];
+            let right = self.laptop[1];
+            self.laptop.push_front(right);
+            self.laptop.push_front(left);
+            self.drift_inserts += 1;
+        }
     }
 
     pub fn levels(&self) -> Levels {
@@ -121,6 +150,16 @@ impl MixClock {
     /// Samples discarded because an input queue exceeded two seconds.
     pub fn dropped_samples(&self) -> u64 {
         self.dropped_samples
+    }
+
+    /// Frames dropped to keep the laptop handoff queue near its target.
+    pub fn drift_drops(&self) -> u64 {
+        self.drift_drops
+    }
+
+    /// Frames repeated to keep the laptop handoff queue near its target.
+    pub fn drift_inserts(&self) -> u64 {
+        self.drift_inserts
     }
 }
 
@@ -186,5 +225,23 @@ mod tests {
         let mut clock = MixClock::new(start);
         clock.push_mic(&frames(0.1, 3 * SAMPLE_RATE as usize));
         assert!(clock.dropped_samples() > 0);
+    }
+
+    #[test]
+    fn drift_controller_drops_a_deep_laptop_queue() {
+        let start = Instant::now();
+        let mut clock = MixClock::new(start);
+        clock.push_laptop(&frames(0.3, SAMPLE_RATE as usize / 10));
+        assert_eq!(clock.tick(start + Duration::from_millis(10)), 1);
+        assert!(clock.drift_drops() > 0);
+    }
+
+    #[test]
+    fn drift_controller_repeats_a_shallow_laptop_queue() {
+        let start = Instant::now();
+        let mut clock = MixClock::new(start);
+        clock.push_laptop(&frames(0.3, MIX_BLOCK_FRAMES));
+        assert_eq!(clock.tick(start + Duration::from_millis(10)), 1);
+        assert_eq!(clock.drift_inserts(), 1);
     }
 }

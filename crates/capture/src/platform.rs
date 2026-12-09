@@ -52,6 +52,7 @@ use crate::{
     AudioKind, AudioShared, CaptureError, FRAME_INTERVAL, FrameData, MonitorInfo, SharedFrame,
     SharedTextureInfo, VideoShared, meter_from_peak,
 };
+use duocast_audio::StereoResampler;
 use duocast_core::error::ErrorCode;
 
 const MONITORINFOF_PRIMARY: u32 = 1;
@@ -774,7 +775,7 @@ fn run_audio_inner(
     let channels = format_info.nChannels;
     let tag = format_info.wFormatTag;
     let bits = format_info.wBitsPerSample;
-    let pcm_supported = rate == 48_000
+    let pcm_supported = rate > 0
         && (1..=2).contains(&channels)
         && (tag == WAVE_FORMAT_IEEE_FLOAT as u16 || tag == 1);
     if !pcm_supported {
@@ -787,6 +788,7 @@ fn run_audio_inner(
             "audio format is not PCM-convertible; meters only"
         );
     }
+    let mut resampler = StereoResampler::new(rate);
 
     let capture: IAudioCaptureClient = unsafe { client.GetService() }
         .map_err(|err| capture_error("Audio capture service tidak tersedia", err))?;
@@ -816,10 +818,19 @@ fn run_audio_inner(
             };
             shared.set(kind, meter_from_peak(peak));
             if let Some(samples) = decoded {
-                shared.push_pcm(kind, &samples);
+                if rate == 48_000 {
+                    shared.push_pcm(kind, &samples);
+                } else {
+                    shared.push_pcm(kind, &resampler.process(&samples));
+                }
             } else if silent && pcm_supported {
                 // Keep the ring continuous through silent packets.
-                shared.push_pcm(kind, &vec![0.0f32; frames as usize * 2]);
+                let silence = vec![0.0f32; frames as usize * 2];
+                if rate == 48_000 {
+                    shared.push_pcm(kind, &silence);
+                } else {
+                    shared.push_pcm(kind, &resampler.process(&silence));
+                }
             }
 
             unsafe { capture.ReleaseBuffer(frames) }
@@ -843,7 +854,7 @@ fn peak_of_samples(samples: &[f32]) -> f32 {
 
 unsafe fn decode_stereo(data: *const u8, frames: u32, format: &WAVEFORMATEX) -> Option<Vec<f32>> {
     let channels = format.nChannels as usize;
-    if !(1..=2).contains(&channels) || format.nSamplesPerSec != 48_000 {
+    if !(1..=2).contains(&channels) || format.nSamplesPerSec == 0 {
         return None;
     }
     let block_align = format.nBlockAlign as usize;
@@ -990,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicates_mono_and_rejects_other_rates() {
+    fn duplicates_mono_and_decodes_other_rates() {
         let mut data = Vec::new();
         for sample in [8_192i16, -8_192] {
             data.extend_from_slice(&sample.to_le_bytes());
@@ -1001,8 +1012,9 @@ mod tests {
         assert_eq!(decoded[0], decoded[1]);
         assert_eq!(decoded[2], decoded[3]);
 
-        let wrong_rate = format(1, 1, 44_100, 16, 2);
-        assert!(unsafe { decode_stereo(data.as_ptr(), 2, &wrong_rate) }.is_none());
+        let other_rate = format(1, 1, 44_100, 16, 2);
+        let decoded = unsafe { decode_stereo(data.as_ptr(), 2, &other_rate) }.expect("44.1k");
+        assert_eq!(decoded.len(), 4);
     }
 
     #[test]

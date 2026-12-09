@@ -1,6 +1,6 @@
 # 07 — Audio Engine
 
-> Status (2026-12-09): the mixer core exists in `crates/audio` (3-channel 48 kHz stereo f32, dB gain, 20 ms fades, −1 dBFS ceiling, peak/RMS, PCM16 WAV evidence). WASAPI now delivers f32 stereo 48 kHz PCM through `AUTOCONVERTPCM` into 2-second rings; `--audio-capture-test` captured and mixed system + mic frames. The Opus codec wrapper (pure-Rust `opus-pure`, 20 ms stereo, 128 kbps) round-trips a tone, encrypted packets travel over QUIC datagrams, and a sequence-ordered jitter buffer handles late/duplicate/lost packets. The Agent UI now sends live system audio and the Host mixer includes it (`laptop audio -18 dB · mix -19 dB`). The limiter is a hard clamp; gap PLC is in place and the mix is clock-paced in 10 ms blocks. Timestamp-based drift correction and A/V sync are next.
+> Status (2026-12-09): the mixer core exists in `crates/audio` (3-channel 48 kHz stereo f32, dB gain, 20 ms fades, −1 dBFS ceiling, peak/RMS, PCM16 WAV evidence). WASAPI now delivers f32 stereo 48 kHz PCM through `AUTOCONVERTPCM` into 2-second rings; `--audio-capture-test` captured and mixed system + mic frames. The Opus codec wrapper (pure-Rust `opus-pure`, 20 ms stereo, 128 kbps) round-trips a tone, encrypted packets travel over QUIC datagrams, and a sequence-ordered jitter buffer handles late/duplicate/lost packets. The Agent UI now sends live system audio and the Host mixer includes it (`laptop audio -18 dB · mix -19 dB`). The limiter is a hard clamp; gap PLC, the 10 ms clock, sample-slip drift correction and a linear 48 kHz resampler are in place. Timestamp-based A/V sync is next.
 
 ## Channels
 
@@ -33,7 +33,7 @@ capture → resample (rubato) → mono/stereo mapping → gain
         → drift correction → mix (sum) → limiter (lookahead 5ms) → AAC encode
 ```
 
-- Semua channel di-resample ke 48kHz sebelum mix; tidak ada resample setelah mix.
+- Semua channel di-resample ke 48kHz sebelum mix; tidak ada resample setelah mix. Implementasi MVP memakai resampler linear stateful; rubato/sinc adalah peningkatan kualitas.
 - Gain dalam dB, diubah ke linear; clamp -60..+12 dB.
 - Mute memakai fade 20ms (bukan potong langsung) untuk menghindari pop.
 - Limiter mencegah sample > -1 dBFS; tidak ada kompresor multi-band di MVP.
