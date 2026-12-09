@@ -453,6 +453,19 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                         } else {
                             ui.label(theme::muted("Menunggu Agent menyambung…"));
                         }
+                        if app.agent_remote_live()
+                            && (app.host_rtt_ms.is_some() || app.host_peer_stats.is_some())
+                        {
+                            let mut parts = Vec::new();
+                            if let Some(rtt) = app.host_rtt_ms {
+                                parts.push(format!("RTT {rtt} ms"));
+                            }
+                            if let Some((bitrate, fps)) = app.host_peer_stats {
+                                parts.push(format!("{:.1} Mbps", bitrate as f32 / 1000.0));
+                                parts.push(format!("{fps:.1} fps"));
+                            }
+                            ui.label(theme::muted(parts.join(" · ")));
+                        }
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui
@@ -1221,6 +1234,9 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                             Color32::from_rgb(0x12, 0x2A, 0x1F),
                         );
                         ui.label(theme::mono(format!("SAS {sas}")));
+                        if let Some(rtt) = app.agent_rtt_ms {
+                            ui.label(theme::muted(format!("RTT {rtt} ms")));
+                        }
                     } else {
                         theme::chip(
                             ui,

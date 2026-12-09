@@ -171,10 +171,13 @@ pub struct DuoCastApp {
     pub pending_pair: Option<PendingPair>,
     pub host_listen_addr: Option<String>,
     pub host_started_at: Instant,
+    pub host_rtt_ms: Option<u32>,
+    pub host_peer_stats: Option<(u32, f32)>,
     pub remote_frame_size: Option<(u32, u32)>,
     pub remote_sequence: u64,
     pub link_status: String,
     pub agent_link_sas: Option<String>,
+    pub agent_rtt_ms: Option<u32>,
     pub last_agent_submit: Instant,
     pub auto_approve: bool,
     pub auto_join_discovered: bool,
@@ -260,10 +263,13 @@ impl DuoCastApp {
             pending_pair: None,
             host_listen_addr: None,
             host_started_at: Instant::now(),
+            host_rtt_ms: None,
+            host_peer_stats: None,
             remote_frame_size: None,
             remote_sequence: 0,
             link_status: "Belum tersambung".to_owned(),
             agent_link_sas: None,
+            agent_rtt_ms: None,
             last_agent_submit: Instant::now(),
             auto_approve: bootstrap.auto_approve,
             auto_join_discovered: bootstrap.auto_join,
@@ -511,6 +517,8 @@ impl DuoCastApp {
                 self.pending_pair = None;
                 self.host_listen_addr = None;
                 self.host_started_at = Instant::now();
+                self.host_rtt_ms = None;
+                self.host_peer_stats = None;
                 self.link_status = "Menunggu Agent…".to_owned();
                 self.toast(
                     "Pairing Host aktif. Bagikan kode ke laptop.",
@@ -527,6 +535,8 @@ impl DuoCastApp {
         self.host_link = None;
         self.pending_pair = None;
         self.host_listen_addr = None;
+        self.host_rtt_ms = None;
+        self.host_peer_stats = None;
         self.remote_frame_size = None;
         self.link_status = "Pairing dihentikan".to_owned();
         if let Some(compositor) = self.compositor.as_mut() {
@@ -599,6 +609,7 @@ impl DuoCastApp {
             Ok(link) => {
                 self.agent_link = Some(link);
                 self.agent_link_sas = None;
+                self.agent_rtt_ms = None;
                 self.link_status = format!("Menyambung ke {addr}…");
                 self.toast("Mencari Host di jaringan…", ToastKind::Info);
                 // The Agent sends H.264 preview frames, so it needs the CPU
@@ -617,6 +628,7 @@ impl DuoCastApp {
     pub fn disconnect_agent(&mut self) {
         self.agent_link = None;
         self.agent_link_sas = None;
+        self.agent_rtt_ms = None;
         self.link_status = "Terputus".to_owned();
     }
 
@@ -711,9 +723,17 @@ impl DuoCastApp {
                         tracing::debug!(sequence, width, height, "remote frame applied");
                     }
                 }
+                HostEvent::Latency { rtt_ms } => {
+                    self.host_rtt_ms = Some(rtt_ms);
+                }
+                HostEvent::PeerStats { bitrate_kbps, fps } => {
+                    self.host_peer_stats = Some((bitrate_kbps, fps));
+                }
                 HostEvent::Disconnected { reason } => {
                     self.link_status = format!("Agent terputus: {reason}");
                     self.remote_frame_size = None;
+                    self.host_rtt_ms = None;
+                    self.host_peer_stats = None;
                     if let Some(compositor) = self.compositor.as_mut() {
                         compositor.reset_agent();
                     }
@@ -758,13 +778,18 @@ impl DuoCastApp {
                 AgentEvent::KeyframeRequested { reason } => {
                     self.link_status = format!("Keyframe diminta: {reason}");
                 }
+                AgentEvent::Latency { rtt_ms } => {
+                    self.agent_rtt_ms = Some(rtt_ms);
+                }
                 AgentEvent::Reconnecting { attempt, delay_ms } => {
                     self.agent_link_sas = None;
+                    self.agent_rtt_ms = None;
                     self.link_status =
                         format!("Menyambung ulang (percobaan {attempt}, {delay_ms} ms)…");
                 }
                 AgentEvent::Disconnected { reason } => {
                     self.agent_link_sas = None;
+                    self.agent_rtt_ms = None;
                     self.link_status = format!("Host terputus: {reason} — mencoba lagi…");
                     self.toast(
                         "Koneksi ke Host terputus; mencoba lagi.",
@@ -781,6 +806,7 @@ impl DuoCastApp {
         if drop_agent_link {
             self.agent_link = None;
             self.agent_link_sas = None;
+            self.agent_rtt_ms = None;
         }
     }
 

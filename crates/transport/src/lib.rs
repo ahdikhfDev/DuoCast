@@ -532,6 +532,14 @@ impl AgentSession {
     /// Move the control receive half to a background task. The main session
     /// keeps the send half, so it can still send video while control messages
     /// (for example `request_keyframe`) are read concurrently.
+    /// Split the control channel so a background task can send pings and
+    /// keyframe requests while the session keeps receiving video.
+    pub fn split_control(&mut self) -> Option<(ControlSender, ControlReceiver)> {
+        let sender = self.control.take_sender()?;
+        let receiver = self.control.take_receiver()?;
+        Some((sender, receiver))
+    }
+
     pub fn take_control_receiver(&mut self) -> Option<ControlReceiver> {
         self.control.take_receiver()
     }
@@ -611,6 +619,19 @@ impl HostSession {
         self.control.recv().await
     }
 
+    /// Move the control receive half to a background task.
+    /// Split the control channel so a background task can send pings and
+    /// keyframe requests while the session keeps receiving video.
+    pub fn split_control(&mut self) -> Option<(ControlSender, ControlReceiver)> {
+        let sender = self.control.take_sender()?;
+        let receiver = self.control.take_receiver()?;
+        Some((sender, receiver))
+    }
+
+    pub fn take_control_receiver(&mut self) -> Option<ControlReceiver> {
+        self.control.take_receiver()
+    }
+
     /// Receive one video frame. Frames outside the replay window (or repeated
     /// frame ids) are rejected.
     pub async fn recv_video(&mut self) -> Result<(VideoHeader, Vec<u8>), TransportError> {
@@ -629,6 +650,29 @@ impl HostSession {
             return Err(TransportError::Replay(header.frame_id));
         }
         Ok((header, payload))
+    }
+}
+
+pub struct ControlSender {
+    send: quinn::SendStream,
+    cipher: CipherState,
+}
+
+impl ControlSender {
+    pub async fn send(&mut self, message: &ControlMessage) -> Result<(), TransportError> {
+        let frame = encode_frame(message)?;
+        let (_, sealed) = self.cipher.seal_next(CONTROL_AAD, &frame)?;
+        let len = u32::try_from(sealed.len())
+            .map_err(|_| TransportError::Pairing("control frame terlalu besar".into()))?;
+        self.send
+            .write_all(&len.to_be_bytes())
+            .await
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        self.send
+            .write_all(&sealed)
+            .await
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        Ok(())
     }
 }
 
@@ -666,9 +710,8 @@ impl ControlReceiver {
 }
 
 struct ControlChannel {
-    send: quinn::SendStream,
+    sender: Option<ControlSender>,
     receiver: Option<ControlReceiver>,
-    send_cipher: CipherState,
 }
 
 impl ControlChannel {
@@ -679,30 +722,24 @@ impl ControlChannel {
         recv_cipher: SessionCipher,
     ) -> Self {
         Self {
-            send,
+            sender: Some(ControlSender {
+                send,
+                cipher: send_cipher,
+            }),
             receiver: Some(ControlReceiver {
                 recv,
                 cipher: recv_cipher,
                 counter: 0,
             }),
-            send_cipher,
         }
     }
 
     async fn send(&mut self, message: &ControlMessage) -> Result<(), TransportError> {
-        let frame = encode_frame(message)?;
-        let (_, sealed) = self.send_cipher.seal_next(CONTROL_AAD, &frame)?;
-        let len = u32::try_from(sealed.len())
-            .map_err(|_| TransportError::Pairing("control frame terlalu besar".into()))?;
-        self.send
-            .write_all(&len.to_be_bytes())
+        self.sender
+            .as_mut()
+            .ok_or(TransportError::Closed)?
+            .send(message)
             .await
-            .map_err(|error| TransportError::Stream(error.to_string()))?;
-        self.send
-            .write_all(&sealed)
-            .await
-            .map_err(|error| TransportError::Stream(error.to_string()))?;
-        Ok(())
     }
 
     async fn recv(&mut self) -> Result<ControlMessage, TransportError> {
@@ -711,6 +748,10 @@ impl ControlChannel {
             .ok_or(TransportError::Closed)?
             .recv()
             .await
+    }
+
+    fn take_sender(&mut self) -> Option<ControlSender> {
+        self.sender.take()
     }
 
     fn take_receiver(&mut self) -> Option<ControlReceiver> {

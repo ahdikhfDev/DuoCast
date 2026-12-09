@@ -76,6 +76,13 @@ pub enum HostEvent {
         height: u32,
         bytes: usize,
     },
+    Latency {
+        rtt_ms: u32,
+    },
+    PeerStats {
+        bitrate_kbps: u32,
+        fps: f32,
+    },
     Disconnected {
         reason: String,
     },
@@ -97,6 +104,9 @@ pub enum AgentEvent {
     },
     KeyframeRequested {
         reason: String,
+    },
+    Latency {
+        rtt_ms: u32,
     },
     Reconnecting {
         attempt: usize,
@@ -326,6 +336,97 @@ async fn host_loop(
                 reason: "session_start".into(),
             })
             .await;
+        let host_clock = Instant::now();
+        if let Some((mut control_sender, mut control_receiver)) = session.split_control() {
+            let events = events.clone();
+            let stop = Arc::clone(&stop);
+            let keyframe_request = Arc::clone(&keyframe_request);
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // (sent-at micros, wall clock) for the outstanding ping.
+                let mut pending_ping: Option<(u64, Instant)> = None;
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if keyframe_request.swap(false, Ordering::AcqRel)
+                                && control_sender
+                                    .send(&ControlMessage::RequestKeyframe {
+                                        reason: "host".into(),
+                                    })
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
+                            let stale = pending_ping
+                                .is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(5));
+                            if stale {
+                                let t0 = host_clock.elapsed().as_micros() as u64;
+                                if control_sender.send(&ControlMessage::Ping { t0 }).await.is_err() {
+                                    break;
+                                }
+                                pending_ping = Some((t0, Instant::now()));
+                            }
+                        }
+                        message = control_receiver.recv() => {
+                            match message {
+                                Ok(ControlMessage::Pong { t0, t1, t2 }) => {
+                                    let now = host_clock.elapsed().as_micros() as u64;
+                                    if pending_ping.is_some_and(|(sent, _)| sent == t0) {
+                                        pending_ping = None;
+                                    }
+                                    let rtt_us = now
+                                        .saturating_sub(t0)
+                                        .saturating_sub(t2.saturating_sub(t1));
+                                    let rtt_ms =
+                                        u32::try_from(rtt_us / 1_000).unwrap_or(u32::MAX);
+                                    let _ = events.send(HostEvent::Latency { rtt_ms });
+                                    let _ = control_sender
+                                        .send(&ControlMessage::Stats {
+                                            rtt_ms,
+                                            loss_pct: 0.0,
+                                            send_bitrate_kbps: 0,
+                                            fps: 0.0,
+                                            queue_ms: 0,
+                                        })
+                                        .await;
+                                }
+                                Ok(ControlMessage::Ping { t0 }) => {
+                                    let now = host_clock.elapsed().as_micros() as u64;
+                                    if control_sender
+                                        .send(&ControlMessage::Pong {
+                                            t0,
+                                            t1: now,
+                                            t2: now,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok(ControlMessage::Stats {
+                                    send_bitrate_kbps,
+                                    fps,
+                                    ..
+                                }) => {
+                                    let _ = events.send(HostEvent::PeerStats {
+                                        bitrate_kbps: send_bitrate_kbps,
+                                        fps,
+                                    });
+                                }
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            });
+        }
         let mut decoder = match Decoder::new() {
             Ok(decoder) => decoder,
             Err(error) => {
@@ -337,13 +438,6 @@ async fn host_loop(
             if stop.load(Ordering::Acquire) {
                 session.close();
                 break;
-            }
-            if keyframe_request.swap(false, Ordering::AcqRel) {
-                let _ = session
-                    .send_control(&ControlMessage::RequestKeyframe {
-                        reason: "host".into(),
-                    })
-                    .await;
             }
             let video = tokio::select! {
                 result = session.recv_video() => Some(result),
@@ -390,11 +484,7 @@ async fn host_loop(
                     }
                     Err(error) => {
                         let _ = events.send(HostEvent::Error(format!("decode H.264: {error}")));
-                        let _ = session
-                            .send_control(&ControlMessage::RequestKeyframe {
-                                reason: "decode_error".into(),
-                            })
-                            .await;
+                        keyframe_request.store(true, Ordering::Release);
                     }
                 },
                 Some(Err(error)) => {
@@ -559,20 +649,39 @@ async fn agent_loop(
                     return;
                 }
                 let keyframe = Arc::new(AtomicBool::new(false));
+                let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
                 if let Some(mut control) = session.take_control_receiver() {
                     let keyframe = Arc::clone(&keyframe);
                     let events = events.clone();
                     tokio::spawn(async move {
                         while let Ok(message) = control.recv().await {
-                            if let ControlMessage::RequestKeyframe { reason } = message {
-                                keyframe.store(true, Ordering::Release);
-                                let _ = events.send(AgentEvent::KeyframeRequested { reason });
+                            match &message {
+                                ControlMessage::RequestKeyframe { reason } => {
+                                    keyframe.store(true, Ordering::Release);
+                                    let _ = events.send(AgentEvent::KeyframeRequested {
+                                        reason: reason.clone(),
+                                    });
+                                }
+                                ControlMessage::Stats { rtt_ms, .. } if *rtt_ms > 0 => {
+                                    let _ = events.send(AgentEvent::Latency { rtt_ms: *rtt_ms });
+                                }
+                                _ => {}
+                            }
+                            if control_tx.send(message).is_err() {
+                                break;
                             }
                         }
                     });
                 }
-                let session_result =
-                    run_agent_session(&mut session, &events, &input, &stop, &keyframe).await;
+                let session_result = run_agent_session(
+                    &mut session,
+                    &events,
+                    &input,
+                    &stop,
+                    &keyframe,
+                    &mut control_rx,
+                )
+                .await;
                 if let Err(error) = session_result {
                     let _ = events.send(AgentEvent::Disconnected {
                         reason: error.to_string(),
@@ -613,6 +722,7 @@ async fn run_agent_session(
     input: &Arc<Mutex<Option<InputFrame>>>,
     stop: &Arc<AtomicBool>,
     keyframe: &Arc<AtomicBool>,
+    control_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ControlMessage>,
 ) -> Result<(), TransportError> {
     let started = Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_millis(1_000 / u64::from(TARGET_FPS)));
@@ -626,10 +736,27 @@ async fn run_agent_session(
     };
     let closed = session.closed();
     tokio::pin!(closed);
+    let mut stats_window = Instant::now();
+    let mut stats_frames = 0u32;
+    let mut stats_bytes = 0u64;
+    let mut control_open = true;
     loop {
         tokio::select! {
             error = &mut closed => {
                 return Err(error);
+            }
+            message = control_rx.recv(), if control_open => {
+                match message {
+                    Some(ControlMessage::Ping { t0 }) => {
+                        let now = started.elapsed().as_micros() as u64;
+                        let _ = session
+                            .send_control(&ControlMessage::Pong { t0, t1: now, t2: now })
+                            .await;
+                    }
+                    Some(_) => {}
+                    None => control_open = false,
+                }
+                continue;
             }
             _ = ticker.tick() => {}
         }
@@ -698,6 +825,25 @@ async fn run_agent_session(
                     bytes: payload.len(),
                     keyframe: keyframe_frame,
                 });
+                stats_frames += 1;
+                stats_bytes += payload.len() as u64;
+                if stats_window.elapsed() >= Duration::from_secs(1) {
+                    let secs = stats_window.elapsed().as_secs_f64().max(0.001);
+                    let bitrate_kbps = (stats_bytes as f64 * 8.0 / secs / 1_000.0) as u32;
+                    let fps = stats_frames as f32 / secs as f32;
+                    let _ = session
+                        .send_control(&ControlMessage::Stats {
+                            rtt_ms: 0,
+                            loss_pct: 0.0,
+                            send_bitrate_kbps: bitrate_kbps,
+                            fps,
+                            queue_ms: 0,
+                        })
+                        .await;
+                    stats_window = Instant::now();
+                    stats_frames = 0;
+                    stats_bytes = 0;
+                }
             }
             Err(error) => return Err(error),
         }
@@ -859,6 +1005,27 @@ mod tests {
             )
         });
         assert!(matches!(sent, AgentEvent::FrameSent { keyframe: true, .. }));
+
+        // The Host pings once a second; the Agent answers and the Host turns
+        // the round trip into a latency event.
+        let latency = wait_host(&host, Duration::from_secs(4), |event| {
+            matches!(event, HostEvent::Latency { .. })
+        });
+        let HostEvent::Latency { rtt_ms } = latency else {
+            unreachable!()
+        };
+        assert!(rtt_ms < 1_000);
+
+        // The Agent reports its send bitrate/fps about once a second.
+        agent.submit_frame(96, 54, gradient(96, 54));
+        let peer = wait_host(&host, Duration::from_secs(4), |event| {
+            matches!(event, HostEvent::PeerStats { .. })
+        });
+        let HostEvent::PeerStats { bitrate_kbps, fps } = peer else {
+            unreachable!()
+        };
+        assert!(bitrate_kbps > 0);
+        assert!(fps > 0.0);
     }
 
     #[test]
