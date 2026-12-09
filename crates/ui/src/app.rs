@@ -8,13 +8,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use duocast_audio::{ChannelConfig, Levels, Mixer};
+use duocast_audio::{Levels, MixClock};
 use duocast_capture::{
     AudioKind, AudioLevels, CaptureEngine, CaptureStatus, MonitorInfo, SharedFrame,
     SharedTextureInfo,
 };
 use duocast_compositor::Compositor;
-use duocast_core::config::{AudioConfig, Config};
+use duocast_core::config::Config;
 use duocast_core::error::UiError;
 use duocast_core::ids::{format_pair_code, new_pair_code, normalize_pair_code};
 use duocast_core::paths::AppPaths;
@@ -149,7 +149,7 @@ pub struct DuoCastApp {
     pub capture_frame_size: Option<(u32, u32)>,
     pub last_capture_sequence: u64,
     pub audio_levels: AudioLevels,
-    pub mixer: Mixer,
+    pub mixer: MixClock,
     pub mix_levels: Levels,
     pub remote_audio_levels: Levels,
     pub monitors: Vec<MonitorInfo>,
@@ -251,7 +251,7 @@ impl DuoCastApp {
             capture_frame_size: None,
             last_capture_sequence: 0,
             audio_levels: AudioLevels::default(),
-            mixer: Mixer::new(),
+            mixer: MixClock::new(Instant::now()),
             mix_levels: Levels::default(),
             remote_audio_levels: Levels::default(),
             monitors: CaptureEngine::list_monitors(),
@@ -1128,15 +1128,26 @@ impl DuoCastApp {
                 .as_ref()
                 .map(|link| link.take_audio_pcm())
                 .unwrap_or_default();
-            if let Some(level) = mix_audio(
-                &mut self.mixer,
-                &self.config.audio,
-                &mic_pcm,
-                &system_pcm,
-                &remote,
-            ) {
-                self.mix_levels = level;
-            }
+            self.mixer.set_configs(
+                duocast_audio::ChannelConfig::new(
+                    self.config.audio.mic_gain_db,
+                    self.config.audio.mic_muted,
+                ),
+                duocast_audio::ChannelConfig::new(
+                    self.config.audio.pc_gain_db,
+                    self.config.audio.pc_muted,
+                ),
+                duocast_audio::ChannelConfig::new(
+                    self.config.audio.laptop_gain_db,
+                    self.config.audio.laptop_muted,
+                ),
+            );
+            self.mixer.push_mic(&mic_pcm);
+            self.mixer.push_pc(&system_pcm);
+            self.mixer.push_laptop(&remote);
+            self.mixer.tick(Instant::now());
+            self.mix_levels = self.mixer.levels();
+            let _ = self.mixer.take_output();
         }
 
         match status {
@@ -1554,7 +1565,13 @@ impl DuoCastApp {
                         .unwrap_or_else(|| "—".to_owned());
                     let bitrate = self
                         .host_peer_stats
-                        .map(|(kbps, _)| format!("{:.1} Mbps", kbps as f32 / 1000.0))
+                        .map(|(kbps, _)| {
+                            if kbps >= 1_000 {
+                                format!("{:.1} Mbps", kbps as f32 / 1000.0)
+                            } else {
+                                format!("{kbps} kbps")
+                            }
+                        })
                         .unwrap_or_else(|| "—".to_owned());
                     widgets::stat_pill(ui, "RTT", &rtt, false);
                     widgets::stat_pill(ui, "Bitrate", &bitrate, false);
@@ -1765,37 +1782,6 @@ impl eframe::App for DuoCastApp {
 
 pub fn default_agent_code() -> String {
     format_pair_code(&new_pair_code())
-}
-
-fn mix_audio(
-    mixer: &mut Mixer,
-    config: &AudioConfig,
-    mic: &[f32],
-    system: &[f32],
-    remote: &[f32],
-) -> Option<Levels> {
-    let frames = mic.len().max(system.len()).max(remote.len()) / 2;
-    if frames == 0 {
-        return None;
-    }
-    let samples = frames * 2;
-    let mut mic_block = vec![0.0f32; samples];
-    let mut system_block = vec![0.0f32; samples];
-    let mut remote_block = vec![0.0f32; samples];
-    mic_block[..mic.len()].copy_from_slice(mic);
-    system_block[..system.len()].copy_from_slice(system);
-    remote_block[..remote.len()].copy_from_slice(remote);
-    let mut out = vec![0.0f32; samples];
-    mixer.set_configs(
-        ChannelConfig::new(config.mic_gain_db, config.mic_muted),
-        ChannelConfig::new(config.pc_gain_db, config.pc_muted),
-        ChannelConfig::new(config.laptop_gain_db, config.laptop_muted),
-    );
-    Some(
-        mixer
-            .mix(&mic_block, &system_block, &remote_block, &mut out)
-            .mix,
-    )
 }
 
 fn resolve_monitor(monitors: &[MonitorInfo], selected_name: Option<&str>) -> Option<usize> {

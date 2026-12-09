@@ -6,9 +6,11 @@
 //! peak/RMS levels. Capture/Opus transport are wired in later slices.
 
 pub mod jitter;
+pub mod mix_clock;
 pub mod opus;
 
 pub use jitter::{JITTER_MAX_FRAMES, JITTER_TARGET_FRAMES, JitterBuffer};
+pub use mix_clock::{MIX_BLOCK_FRAMES, MixClock};
 pub use opus::{OPUS_BITRATE_BPS, OPUS_FRAME_MS, OPUS_FRAME_SAMPLES, OpusCodec, OpusError};
 
 /// Internal sample rate for the mix.
