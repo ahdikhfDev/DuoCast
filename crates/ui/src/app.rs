@@ -679,7 +679,31 @@ impl DuoCastApp {
         self.link_status = "Terputus".to_owned();
     }
 
+    fn apply_due_remote_frame(&mut self) {
+        let Some(frame) = self.host_link.as_ref().and_then(|link| link.take_frame()) else {
+            return;
+        };
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.update_agent_frame(frame.width, frame.height, &frame.rgba);
+        }
+        self.remote_frame_size = Some((frame.width, frame.height));
+        self.remote_sequence = frame.sequence;
+        self.link_status = format!(
+            "Agent live · {}×{} · {}",
+            frame.width,
+            frame.height,
+            format_frame_size(frame.bytes)
+        );
+        tracing::debug!(
+            sequence = frame.sequence,
+            width = frame.width,
+            height = frame.height,
+            "remote frame applied"
+        );
+    }
+
     fn sync_links(&mut self) {
+        self.apply_due_remote_frame();
         self.remote_audio_levels = self
             .host_link
             .as_ref()
@@ -770,25 +794,9 @@ impl DuoCastApp {
                         ToastKind::Success,
                     );
                 }
-                HostEvent::Frame {
-                    sequence,
-                    width,
-                    height,
-                    bytes,
-                } => {
-                    if let Some(frame) = self.host_link.as_ref().and_then(|link| link.take_frame())
-                    {
-                        if let Some(compositor) = self.compositor.as_mut() {
-                            compositor.update_agent_frame(frame.width, frame.height, &frame.rgba);
-                        }
-                        self.remote_frame_size = Some((frame.width, frame.height));
-                        self.remote_sequence = frame.sequence;
-                        self.link_status = format!(
-                            "Agent live · {width}×{height} · {}",
-                            format_frame_size(bytes)
-                        );
-                        tracing::debug!(sequence, width, height, "remote frame applied");
-                    }
+                HostEvent::Frame { .. } => {
+                    // Frames are applied by apply_due_remote_frame once their
+                    // 60 ms presentation delay has elapsed.
                 }
                 HostEvent::Latency { rtt_ms } => {
                     self.host_rtt_ms = Some(rtt_ms);

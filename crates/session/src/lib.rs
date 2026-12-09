@@ -35,6 +35,8 @@ use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
 pub const DEFAULT_BIND: &str = "0.0.0.0:47800";
 pub const TARGET_FPS: u32 = 15;
 pub const VIDEO_BITRATE_BPS: u32 = 4_000_000;
+/// Video is held this long so it lines up with the audio jitter buffer.
+pub const VIDEO_PRESENT_DELAY: Duration = Duration::from_millis(60);
 pub const MIN_VIDEO_KBPS: u32 = 800;
 pub const MAX_VIDEO_KBPS: u32 = VIDEO_BITRATE_BPS / 1_000;
 const MAX_AUDIO_SAMPLES: usize = 48_000 * 2 * 2;
@@ -116,6 +118,7 @@ pub struct RemoteFrame {
     pub rgba: Vec<u8>,
     pub sequence: u64,
     pub bytes: usize,
+    pub present_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -241,7 +244,7 @@ pub struct HostLink {
     pub pair_code: String,
     events: Receiver<HostEvent>,
     commands: Sender<HostCommand>,
-    latest: Arc<Mutex<Option<RemoteFrame>>>,
+    latest: Arc<Mutex<VecDeque<RemoteFrame>>>,
     audio_pcm: Arc<Mutex<VecDeque<f32>>>,
     audio_level: Arc<Mutex<Levels>>,
     audio_plc: Arc<AtomicU64>,
@@ -273,7 +276,7 @@ impl HostLink {
     pub fn start_with_room(bind: SocketAddr, room: HostRoom) -> Result<Self, SessionError> {
         let (event_tx, event_rx) = mpsc::channel();
         let (command_tx, command_rx) = mpsc::channel();
-        let latest = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(VecDeque::new()));
         let audio_pcm = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_AUDIO_SAMPLES)));
         let audio_level = Arc::new(Mutex::new(Levels::default()));
         let audio_plc = Arc::new(AtomicU64::new(0));
@@ -378,10 +381,20 @@ impl HostLink {
     }
 
     pub fn take_frame(&self) -> Option<RemoteFrame> {
-        self.latest
+        self.take_frame_at(Instant::now())
+    }
+
+    /// Pop the oldest frame whose 60 ms presentation delay has elapsed.
+    pub fn take_frame_at(&self, now: Instant) -> Option<RemoteFrame> {
+        let mut queue = self
+            .latest
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if queue.front().is_some_and(|frame| frame.present_at <= now) {
+            queue.pop_front()
+        } else {
+            None
+        }
     }
 
     /// Latest remote audio peak/RMS.
@@ -410,7 +423,7 @@ impl HostLink {
         if video == LATENCY_UNSET || audio == LATENCY_UNSET {
             None
         } else {
-            Some(video - audio)
+            Some(video + VIDEO_PRESENT_DELAY.as_micros() as i64 - audio)
         }
     }
 
@@ -446,7 +459,7 @@ async fn host_loop(
     room: HostRoom,
     approver: Arc<UiApprover>,
     events: Sender<HostEvent>,
-    latest: Arc<Mutex<Option<RemoteFrame>>>,
+    latest: Arc<Mutex<VecDeque<RemoteFrame>>>,
     audio_pcm: Arc<Mutex<VecDeque<f32>>>,
     audio_level: Arc<Mutex<Levels>>,
     audio_plc: Arc<AtomicU64>,
@@ -724,14 +737,21 @@ async fn host_loop(
                             yuv.write_rgba8(&mut rgba);
                             sequence += 1;
                             let bytes = payload.len();
-                            *latest.lock().unwrap_or_else(|poison| poison.into_inner()) =
-                                Some(RemoteFrame {
+                            {
+                                let mut queue =
+                                    latest.lock().unwrap_or_else(|poison| poison.into_inner());
+                                queue.push_back(RemoteFrame {
                                     width,
                                     height,
                                     rgba,
                                     sequence,
                                     bytes,
+                                    present_at: Instant::now() + VIDEO_PRESENT_DELAY,
                                 });
+                                while queue.len() > 4 {
+                                    queue.pop_front();
+                                }
+                            }
                             let _ = events.send(HostEvent::Frame {
                                 sequence,
                                 width,
@@ -1432,7 +1452,17 @@ mod tests {
         };
         assert_eq!((width, height), (96, 54));
         assert!(bytes > 0);
-        let frame = host.take_frame().expect("frame");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let frame = loop {
+            if let Some(frame) = host.take_frame() {
+                break frame;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "frame did not leave the presentation delay"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert_eq!((frame.width, frame.height), (96, 54));
         assert_eq!(frame.rgba.len(), 96 * 54 * 4);
 
