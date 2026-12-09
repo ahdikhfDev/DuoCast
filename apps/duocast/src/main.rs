@@ -616,11 +616,11 @@ fn audio_link_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
                 tokio::time::timeout(Duration::from_secs(2), host.recv_audio()).await??;
             jitter.push(header.seq, packet);
             received += 1;
-            while let Some(packet) = jitter.pop() {
+            while let Some((_seq, packet)) = jitter.pop() {
                 decoded.extend_from_slice(codec.decode(&packet)?);
             }
         }
-        while let Some(packet) = jitter.pop() {
+        while let Some((_seq, packet)) = jitter.pop() {
             decoded.extend_from_slice(codec.decode(&packet)?);
         }
         let peak = peak_level(&decoded);

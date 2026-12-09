@@ -243,6 +243,7 @@ pub struct HostLink {
     latest: Arc<Mutex<Option<RemoteFrame>>>,
     audio_pcm: Arc<Mutex<VecDeque<f32>>>,
     audio_level: Arc<Mutex<Levels>>,
+    audio_plc: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
     kick_peer: Arc<AtomicBool>,
@@ -271,6 +272,7 @@ impl HostLink {
         let latest = Arc::new(Mutex::new(None));
         let audio_pcm = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_AUDIO_SAMPLES)));
         let audio_level = Arc::new(Mutex::new(Levels::default()));
+        let audio_plc = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let keyframe_request = Arc::new(AtomicBool::new(false));
         let kick_peer = Arc::new(AtomicBool::new(false));
@@ -284,6 +286,7 @@ impl HostLink {
         let latest_for_thread = Arc::clone(&latest);
         let audio_for_thread = Arc::clone(&audio_pcm);
         let audio_level_for_thread = Arc::clone(&audio_level);
+        let audio_plc_for_thread = Arc::clone(&audio_plc);
         let stop_for_thread = Arc::clone(&stop);
         let keyframe_for_thread = Arc::clone(&keyframe_request);
         let kick_for_thread = Arc::clone(&kick_peer);
@@ -309,6 +312,7 @@ impl HostLink {
                     latest_for_thread,
                     audio_for_thread,
                     audio_level_for_thread,
+                    audio_plc_for_thread,
                     stop_for_thread,
                     keyframe_for_thread,
                     kick_for_thread,
@@ -325,6 +329,7 @@ impl HostLink {
             latest,
             audio_pcm,
             audio_level,
+            audio_plc,
             stop,
             keyframe_request,
             kick_peer,
@@ -371,6 +376,11 @@ impl HostLink {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    /// Number of 20 ms frames concealed after packet loss.
+    pub fn audio_plc_frames(&self) -> u64 {
+        self.audio_plc.load(Ordering::Relaxed)
+    }
+
     /// Drain decoded remote audio: interleaved stereo f32 at 48 kHz.
     pub fn take_audio_pcm(&self) -> Vec<f32> {
         let mut ring = self
@@ -406,6 +416,7 @@ async fn host_loop(
     latest: Arc<Mutex<Option<RemoteFrame>>>,
     audio_pcm: Arc<Mutex<VecDeque<f32>>>,
     audio_level: Arc<Mutex<Levels>>,
+    audio_plc: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
     kick_peer: Arc<AtomicBool>,
@@ -614,12 +625,28 @@ async fn host_loop(
             }
         };
         let mut audio_jitter = JitterBuffer::new(3);
+        let mut next_audio_seq: Option<u32> = None;
         if let Ok(mut ring) = audio_pcm.lock() {
             ring.clear();
         }
+        audio_plc.store(0, Ordering::Relaxed);
         *audio_level
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Levels::default();
+        let push_pcm = |pcm: &[f32]| {
+            let level = levels(pcm);
+            *audio_level
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = level;
+            let mut ring = audio_pcm
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            ring.extend(pcm.iter().copied());
+            let excess = ring.len().saturating_sub(MAX_AUDIO_SAMPLES);
+            if excess > 0 {
+                let _ = ring.drain(..excess);
+            }
+        };
         loop {
             if stop.load(Ordering::Acquire) {
                 session.close();
@@ -679,25 +706,24 @@ async fn host_loop(
                 },
                 Some(Ok(MediaPacket::Audio(header, payload))) => {
                     audio_jitter.push(header.seq, payload);
-                    while let Some(packet) = audio_jitter.pop() {
+                    while let Some((seq, packet)) = audio_jitter.pop() {
                         let Some(codec) = audio_decoder.as_mut() else {
                             break;
                         };
-                        match codec.decode(&packet) {
-                            Ok(pcm) => {
-                                let level = levels(pcm);
-                                *audio_level
-                                    .lock()
-                                    .unwrap_or_else(|poison| poison.into_inner()) = level;
-                                let mut ring = audio_pcm
-                                    .lock()
-                                    .unwrap_or_else(|poison| poison.into_inner());
-                                ring.extend(pcm.iter().copied());
-                                let excess = ring.len().saturating_sub(MAX_AUDIO_SAMPLES);
-                                if excess > 0 {
-                                    let _ = ring.drain(..excess);
+                        if let Some(next) = next_audio_seq {
+                            let missing = seq.saturating_sub(next).min(5);
+                            for _ in 0..missing {
+                                if let Ok(pcm) = codec.decode(&[]) {
+                                    audio_plc.fetch_add(1, Ordering::Relaxed);
+                                    push_pcm(pcm);
                                 }
                             }
+                        }
+                        if next_audio_seq.is_none_or(|next| seq >= next) {
+                            next_audio_seq = seq.checked_add(1);
+                        }
+                        match codec.decode(&packet) {
+                            Ok(pcm) => push_pcm(pcm),
                             Err(error) => {
                                 tracing::warn!(%error, "Opus decode failed");
                             }

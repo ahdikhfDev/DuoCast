@@ -15,7 +15,7 @@
 - **Zero-copy capture on Vulkan** — WGC writes a 3-slot ring of 1920×1080 D3D11 shared textures; the wgpu compositor imports the NT handles and samples them directly. D3D11 event queries and wgpu submission callbacks keep producer and consumer from overwriting a slot in use. Other backends fall back to the 960×540 CPU path.
 - **GPU compositor** — a wgpu render pass composites host + laptop sources into a 1920×1080 program texture with z-order, contain/cover, crop, rotation and opacity. The preview samples that same texture through egui-wgpu, so it is not recomposited on the CPU.
 - **Live system audio meters** — WASAPI microphone + default-render loopback, peak meters mapped to a −60…0 dB scale. The lab capture showed the system meter moving while audio played.
-- **Audio capture + mixer core** — WASAPI capture now delivers f32 stereo 48 kHz PCM (Windows auto-convert) into a 2-second ring per channel; `duocast-audio` mixes mic + PC + laptop with dB gain, 20 ms fades, a −1 dBFS ceiling, peak/RMS and a PCM16 WAV writer. The pure-Rust `opus-pure` codec encodes/decodes 20 ms stereo frames at 128 kbps, encrypted Opus packets travel over QUIC datagrams with a replay window, and a sequence-ordered jitter buffer handles late/duplicate/lost packets. The Agent UI sends its captured system audio live and the Host mixes it into the laptop channel; [host-audio2.png](docs/screenshots/host-audio2.png) shows `laptop audio -18 dB · mix -19 dB`.
+- **Audio capture + mixer core** — WASAPI capture now delivers f32 stereo 48 kHz PCM (Windows auto-convert) into a 2-second ring per channel; `duocast-audio` mixes mic + PC + laptop with dB gain, 20 ms fades, a −1 dBFS ceiling, peak/RMS and a PCM16 WAV writer. The pure-Rust `opus-pure` codec encodes/decodes 20 ms stereo frames at 128 kbps, encrypted Opus packets travel over QUIC datagrams with a replay window, and a sequence-ordered jitter buffer handles late/duplicate/lost packets. The Agent UI sends its captured system audio live and the Host mixes it into the laptop channel; [host-audio2.png](docs/screenshots/host-audio2.png) shows `laptop audio -18 dB · mix -19 dB`. Sequence gaps are concealed with Opus PLC and counted.
 - **Host studio** — scene presets (side-by-side, PiP, focus host/laptop, stack), program canvas, drag/resize with 8 px snap, safe-area guides, keyboard shortcuts, audio mixer with gain/mute/limiter, output management, recording settings and a live status strip.
 - **Agent share shell** — source preview, monitor selector, system/mic audio toggles, capture consent state, pairing code entry, relay address and a red capture indicator.
 - **Pairing-ready protocol** — control messages v1 (MessagePack + `u32` framing), X25519 → HKDF → ChaCha20-Poly1305, six-character SAS, media headers for H.264/Opus, AEAD framing and a 1024-packet replay window.
@@ -25,7 +25,7 @@
 - **Deterministic test source** — SMPTE-style bars, moving box, A/V sync flash, timecode and a 1 kHz beep every second, all generated in code.
 - **Operational hygiene** — config repair with backup, atomic saves, single-instance lock, rolling JSON logs, redacted diagnostics, `--no-ui` headless checks and a development screenshot flag.
 - **Pairing hygiene** — 10-minute room code, countdown + “Kode baru” in the Host panel, and a 10-minute block after five wrong codes from the same IP.
-- **Quality gates** - 146 unit/property/GPU/QUIC/link/reconnect/security/audio tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
+- **Quality gates** - 147 unit/property/GPU/QUIC/link/reconnect/security/audio tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
 
 ![Role picker](docs/screenshots/role-select.png)
 
@@ -37,7 +37,7 @@ These are intentional Phase 3+ items, not hidden stubs:
 - Shared-texture import on DX12/non-Vulkan backends; those machines currently use the 960×540 CPU fallback.
 - Relay server, two-machine LAN validation and a physical monitor unplug test.
 - Hardware H.264 encode (NVENC/QSV/Media Foundation); the live link currently uses software OpenH264.
-- Clock-paced audio playback + PLC, and A/V clock sync.
+- Clock-paced audio playback and A/V clock sync.
 - RTMP muxing, fan-out, recording and connection tests.
 - macOS/Linux runtime verification, installers, code signing and auto-update.
 

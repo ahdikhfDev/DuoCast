@@ -73,7 +73,7 @@ impl JitterBuffer {
     /// Return the next frame in sequence order. A missing sequence number is
     /// skipped (counted in [`gaps`](Self::gaps)) so a single lost datagram
     /// cannot stall playback.
-    pub fn pop(&mut self) -> Option<Vec<u8>> {
+    pub fn pop(&mut self) -> Option<(u32, Vec<u8>)> {
         if !self.is_ready() {
             return None;
         }
@@ -84,14 +84,14 @@ impl JitterBuffer {
         let next = self.next_seq?;
         if let Some(frame) = self.frames.remove(&next) {
             self.next_seq = next.checked_add(1);
-            return Some(frame);
+            return Some((next, frame));
         }
         // The expected packet is missing. Move to the oldest buffered frame
         // and count each skipped sequence number.
         let oldest = *self.frames.keys().next()?;
         self.gaps += u64::from(oldest.saturating_sub(next));
         self.next_seq = oldest.checked_add(1);
-        self.frames.remove(&oldest)
+        self.frames.remove(&oldest).map(|frame| (oldest, frame))
     }
 
     /// Sequence gaps skipped because packets were lost.
@@ -122,9 +122,9 @@ mod tests {
         buffer.push(2, frame(2));
         assert!(buffer.is_ready());
 
-        assert_eq!(buffer.pop().unwrap()[0], 0u8);
-        assert_eq!(buffer.pop().unwrap()[0], 1u8);
-        assert_eq!(buffer.pop().unwrap()[0], 2u8);
+        assert_eq!(buffer.pop().unwrap().1[0], 0u8);
+        assert_eq!(buffer.pop().unwrap().1[0], 1u8);
+        assert_eq!(buffer.pop().unwrap().1[0], 2u8);
         assert!(buffer.pop().is_none());
     }
 
@@ -134,10 +134,10 @@ mod tests {
         buffer.push(0, frame(0));
         buffer.push(2, frame(2));
         buffer.push(3, frame(3));
-        assert_eq!(buffer.pop().unwrap()[0], 0u8);
-        assert_eq!(buffer.pop().unwrap()[0], 2u8);
+        assert_eq!(buffer.pop().unwrap().1[0], 0u8);
+        assert_eq!(buffer.pop().unwrap().1[0], 2u8);
         assert_eq!(buffer.gaps(), 1);
-        assert_eq!(buffer.pop().unwrap()[0], 3u8);
+        assert_eq!(buffer.pop().unwrap().1[0], 3u8);
     }
 
     #[test]
@@ -145,7 +145,7 @@ mod tests {
         let mut buffer = JitterBuffer::new(2);
         buffer.push(0, frame(0));
         buffer.push(1, frame(1));
-        assert_eq!(buffer.pop().unwrap()[0], 0u8);
+        assert_eq!(buffer.pop().unwrap().1[0], 0u8);
 
         buffer.push(0, frame(0));
         assert_eq!(buffer.dropped(), 1);

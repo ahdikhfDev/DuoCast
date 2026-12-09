@@ -129,4 +129,25 @@ mod tests {
             Err(OpusError::FrameSize { .. })
         ));
     }
+
+    #[test]
+    fn opus_plc_produces_a_frame_after_loss() {
+        let mut codec = OpusCodec::new().expect("codec");
+        let mut phase = 0.0;
+        let mut input = Vec::new();
+        tone_stereo(
+            440.0,
+            0.4,
+            (crate::SAMPLE_RATE / 10) as usize,
+            &mut input,
+            &mut phase,
+        );
+        for frame in input.as_chunks::<{ OPUS_FRAME_SAMPLES * CHANNELS }>().0 {
+            let packet = codec.encode(frame).expect("encode").to_vec();
+            codec.decode(&packet).expect("decode");
+        }
+        let plc = codec.decode(&[]).expect("plc");
+        assert_eq!(plc.len(), OPUS_FRAME_SAMPLES * CHANNELS);
+        assert!(plc.iter().any(|sample| sample.abs() > 1e-6));
+    }
 }
