@@ -11,7 +11,7 @@
 ## What works today
 
 - **Native desktop shell** — Rust 2024, `egui` + `eframe` + `wgpu`, Indonesian UI, bundled Inter + JetBrains Mono, dark studio theme from the planning docs.
-- **Windows screen capture** — Windows Graphics Capture (WGC) for a monitor, cursor capture and DPI-aware monitor sizes. Capture starts only after the user presses **Mulai capture**.
+- **Windows screen capture** - Windows Graphics Capture (WGC) for a monitor, cursor capture and DPI-aware monitor sizes. Capture starts only after the user presses **Mulai capture**. If the selected display is unplugged it falls back to the primary monitor and restarts capture; if every display is gone it waits for one to return.
 - **Zero-copy capture on Vulkan** — WGC writes a 3-slot ring of 1920×1080 D3D11 shared textures; the wgpu compositor imports the NT handles and samples them directly. D3D11 event queries and wgpu submission callbacks keep producer and consumer from overwriting a slot in use. Other backends fall back to the 960×540 CPU path.
 - **GPU compositor** — a wgpu render pass composites host + laptop sources into a 1920×1080 program texture with z-order, contain/cover, crop, rotation and opacity. The preview samples that same texture through egui-wgpu, so it is not recomposited on the CPU.
 - **Live system audio meters** — WASAPI microphone + default-render loopback, peak meters mapped to a −60…0 dB scale. The lab capture showed the system meter moving while audio played.
@@ -24,7 +24,7 @@
 - **Deterministic test source** — SMPTE-style bars, moving box, A/V sync flash, timecode and a 1 kHz beep every second, all generated in code.
 - **Operational hygiene** — config repair with backup, atomic saves, single-instance lock, rolling JSON logs, redacted diagnostics, `--no-ui` headless checks and a development screenshot flag.
 - **Pairing hygiene** — 10-minute room code, countdown + “Kode baru” in the Host panel, and a 10-minute block after five wrong codes from the same IP.
-- **Quality gates** - 130 unit/property/GPU/QUIC/link/reconnect/security tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
+- **Quality gates** - 132 unit/property/GPU/QUIC/link/reconnect/security tests, `cargo fmt --check`, `cargo clippy -- -D warnings` and a Windows/macOS/Linux GitHub Actions matrix.
 
 ![Role picker](docs/screenshots/role-select.png)
 
@@ -34,7 +34,7 @@ These are intentional Phase 3+ items, not hidden stubs:
 
 - macOS ScreenCaptureKit and Linux PipeWire/X11 capture.
 - Shared-texture import on DX12/non-Vulkan backends; those machines currently use the 960×540 CPU fallback.
-- Relay server and two-machine LAN validation.
+- Relay server, two-machine LAN validation and a physical monitor unplug test.
 - Hardware H.264 encode (NVENC/QSV/Media Foundation); the live link currently uses software OpenH264.
 - Opus audio transport, jitter buffer and A/V clock sync.
 - RTMP muxing, fan-out, recording and connection tests.

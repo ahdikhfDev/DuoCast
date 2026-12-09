@@ -149,6 +149,8 @@ pub struct DuoCastApp {
     pub audio_levels: AudioLevels,
     pub monitors: Vec<MonitorInfo>,
     pub selected_monitor: usize,
+    pub capture_intent: bool,
+    pub monitor_poll_at: Instant,
     pub capture_stalled: bool,
     pub capture_shared: bool,
     pub shared_imported: bool,
@@ -246,6 +248,8 @@ impl DuoCastApp {
             audio_levels: AudioLevels::default(),
             monitors: CaptureEngine::list_monitors(),
             selected_monitor: 0,
+            capture_intent: false,
+            monitor_poll_at: Instant::now(),
             capture_stalled: false,
             capture_shared: false,
             shared_imported: false,
@@ -911,7 +915,8 @@ impl DuoCastApp {
     }
 
     fn start_capture_mode(&mut self, allow_shared: bool) {
-        self.stop_capture();
+        self.stop_capture_inner(false);
+        self.capture_intent = true;
         if self.monitors.is_empty() {
             self.set_error(UiError::new(
                 duocast_core::ErrorCode::CaptureUnsupported,
@@ -957,19 +962,27 @@ impl DuoCastApp {
                 );
             }
             Err(error) => {
+                self.capture_intent = false;
                 self.set_error(UiError::new(error.code, error.message));
             }
         }
     }
 
     pub fn stop_capture(&mut self) {
+        self.capture_intent = false;
+        self.stop_capture_inner(true);
+    }
+
+    fn stop_capture_inner(&mut self, notify: bool) {
         self.free_shared_views();
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.clear_shared_host();
         }
         if let Some(mut engine) = self.capture.take() {
             engine.stop();
-            self.toast("Capture layar dihentikan.", ToastKind::Info);
+            if notify {
+                self.toast("Capture layar dihentikan.", ToastKind::Info);
+            }
         }
         self.capture_texture = None;
         self.capture_frame_size = None;
@@ -1016,6 +1029,62 @@ impl DuoCastApp {
     pub fn shared_source_texture(&self) -> Option<egui::TextureId> {
         self.active_shared_slot
             .and_then(|slot| self.shared_texture_ids.get(slot).copied())
+    }
+
+    fn poll_monitors(&mut self) {
+        if !self.capture_intent || Instant::now() < self.monitor_poll_at {
+            return;
+        }
+        self.monitor_poll_at = Instant::now() + Duration::from_secs(2);
+        let selected_name = self
+            .monitors
+            .get(self.selected_monitor)
+            .map(|m| m.name.clone());
+        self.monitors = CaptureEngine::list_monitors();
+        if self.monitors.is_empty() {
+            if self.capture.is_some() {
+                self.stop_capture_inner(false);
+                self.capture_intent = true;
+                self.toast(
+                    "Semua monitor terlepas; menunggu monitor kembali.",
+                    ToastKind::Warning,
+                );
+            }
+            return;
+        }
+        let selected_gone = selected_name
+            .as_deref()
+            .is_some_and(|name| !self.monitors.iter().any(|monitor| monitor.name == name));
+        let Some(index) = resolve_monitor(&self.monitors, selected_name.as_deref()) else {
+            return;
+        };
+        self.selected_monitor = index;
+        if selected_gone {
+            let target = self.monitors[index].name.clone();
+            if self.capture.is_some() {
+                self.stop_capture_inner(false);
+                self.capture_intent = true;
+            }
+            self.start_capture_mode(true);
+            self.toast(
+                format!(
+                    "Monitor {} dilepas; pindah ke {target}.",
+                    selected_name.as_deref().unwrap_or("?")
+                ),
+                ToastKind::Warning,
+            );
+            return;
+        }
+        if self.capture.is_none() {
+            self.start_capture_mode(true);
+            self.toast(
+                format!(
+                    "Capture dipulihkan di {}.",
+                    self.monitors[self.selected_monitor].name
+                ),
+                ToastKind::Success,
+            );
+        }
     }
 
     fn sync_capture(&mut self, ctx: &egui::Context) {
@@ -1548,6 +1617,7 @@ impl eframe::App for DuoCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
+        self.poll_monitors();
         self.sync_capture(&ctx);
         self.sync_links();
         self.update_compositor();
@@ -1651,6 +1721,23 @@ pub fn default_agent_code() -> String {
     format_pair_code(&new_pair_code())
 }
 
+fn resolve_monitor(monitors: &[MonitorInfo], selected_name: Option<&str>) -> Option<usize> {
+    if monitors.is_empty() {
+        return None;
+    }
+    if let Some(name) = selected_name
+        && let Some(index) = monitors.iter().position(|monitor| monitor.name == name)
+    {
+        return Some(index);
+    }
+    Some(
+        monitors
+            .iter()
+            .position(|monitor| monitor.primary)
+            .unwrap_or(0),
+    )
+}
+
 fn format_frame_size(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -1673,4 +1760,35 @@ fn parse_host_addr(input: &str) -> Option<SocketAddr> {
         .and_then(|port| port.parse::<u16>().ok())
         .unwrap_or(47_800);
     format!("{trimmed}:{port}").parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_monitor;
+    use duocast_capture::MonitorInfo;
+
+    fn monitor(index: usize, name: &str, primary: bool) -> MonitorInfo {
+        MonitorInfo {
+            index,
+            name: name.into(),
+            width: 1920,
+            height: 1080,
+            primary,
+        }
+    }
+
+    #[test]
+    fn monitor_resolution_keeps_the_selected_display() {
+        let monitors = vec![monitor(0, "A", false), monitor(1, "B", true)];
+        assert_eq!(resolve_monitor(&monitors, Some("A")), Some(0));
+        assert_eq!(resolve_monitor(&monitors, Some("B")), Some(1));
+    }
+
+    #[test]
+    fn monitor_resolution_falls_back_to_primary() {
+        let monitors = vec![monitor(0, "A", false), monitor(1, "B", true)];
+        assert_eq!(resolve_monitor(&monitors, Some("gone")), Some(1));
+        assert_eq!(resolve_monitor(&monitors, None), Some(1));
+        assert_eq!(resolve_monitor(&[], Some("A")), None);
+    }
 }

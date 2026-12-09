@@ -164,10 +164,11 @@ duocast-capture     5 passed
 duocast-compositor  7 passed (4 of them read pixels back from a real GPU)
 duocast-core       56 passed
 duocast-protocol   30 passed
-duocast-storage    11 passed
+duocast-storage    12 passed
 duocast-transport  10 passed (QUIC, expiry, rate limit, resume token, certificate pin)
 duocast-session     7 passed (H.264 link, keyframe, RTT/stats, adaptive bitrate, resume, pin fallback, Host-restart reconnect)
-total             130 passed, 0 failed
+duocast-ui          2 passed (monitor hotplug selection)
+total             132 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -205,6 +206,7 @@ total             130 passed, 0 failed
 | TLS certificate pinning | **Done** | The first successful handshake records the Host leaf SHA-256 fingerprint (TOFU, authenticated by the code + SAS + approval). The Agent loads it from the SQLite `devices` table keyed by `IP:port` before connecting and saves it after every successful handshake. Reconnects require the same certificate; a mismatch emits `CertificateChanged`, clears the pin/token and asks for a new approval. Tests: `certificate_pin_blocks_a_different_host`, `trusted_device_fingerprint_round_trips`, `wrong_saved_pin_falls_back_to_approval` |
 | mDNS discovery | **Done** | Host advertises `_duocast._udp.local.` with room/proto/host; Agent browses, prefers an address on its own subnet, and fills IP + room in the UI. Pair code is not advertised. |
 | Discovery test | **Done** | `--discover-test` found `THIRTY` at `192.168.1.200:47800`, room `D6P27N4A508D`, proto 1 |
+| Monitor hotplug | **Done (logic)** | The UI re-enumerates monitors every 2 s while capture is wanted. A removed selected display falls back to the primary monitor and restarts capture; when every display is gone it waits and restarts on the next one. Tests: `monitor_resolution_keeps_the_selected_display`, `monitor_resolution_falls_back_to_primary`. A physical unplug/replug test is still pending. |
 | Keyframe request | **Done** | Host sends `request_keyframe` on session start and decode error; Agent receives it on a background control task, forces an OpenH264 IDR, and the UI shows `IDR` on the next frame |
 | RTT + peer stats | **Done** | Host pings once a second and derives RTT from the encrypted `Pong`; the Agent reports send bitrate/fps once a second; the Host UI shows `RTT x ms · y.y Mbps · z.z fps`, the Agent shows RTT and its encoder target |
 | Hardware H.264 (NVENC/QSV/MF) | Not done | OpenH264 software currently; local FFmpeg has `h264_mf`, `h264_nvenc`, `h264_qsv`, but no FFmpeg is linked and the GPL x264 path is avoided |
@@ -313,7 +315,7 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 1. Move H.264 to a hardware encoder (Media Foundation / NVENC / QSV first; keep the GPL `libx264` path out of the shipped build) and feed the existing uni-stream framing.
 2. Record a real two-machine LAN run (latency p95, loss, and bitrate behavior) before calling the Phase 4 DoD met.
 3. Feed the Agent's GPU shared texture or a hardware encoder surface directly so preview/encode do not drop back to CPU.
-4. Add monitor hotplug/source-lost recovery while the output stays alive.
+4. Physically test monitor unplug/replug and source-lost recovery while the Agent link stays up.
 5. Keep the test-pattern and WASAPI paths for deterministic CI.
 6. Optional Phase 3 follow-up: match the Vulkan and D3D11 adapters by LUID and/or add a DX12 import so zero-copy is not Vulkan-only.
 7. Optional Phase 3 follow-up: record a real game/video benchmark before making a 1080p60 claim.
