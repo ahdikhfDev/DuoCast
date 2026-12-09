@@ -18,7 +18,7 @@ use duocast_core::ids::{format_pair_code, new_pair_code, normalize_pair_code};
 use duocast_core::paths::AppPaths;
 use duocast_core::scene::Scene;
 use duocast_core::state::{AppMode, AppPhase};
-use duocast_session::{AgentEvent, AgentLink, HostEvent, HostLink};
+use duocast_session::{AgentEvent, AgentLink, DiscoveredHost, Discovery, HostEvent, HostLink};
 use duocast_storage::{Database, Destination, SceneSummary, SecretStore};
 
 pub use crate::theme::install;
@@ -49,6 +49,8 @@ pub struct Bootstrap {
     pub host_pairing: bool,
     pub auto_approve: bool,
     pub join_host: Option<String>,
+    pub discover: bool,
+    pub auto_join: bool,
 }
 
 impl Default for Bootstrap {
@@ -65,6 +67,8 @@ impl Default for Bootstrap {
             host_pairing: false,
             auto_approve: false,
             join_host: None,
+            discover: false,
+            auto_join: false,
         }
     }
 }
@@ -96,6 +100,7 @@ pub struct PendingPair {
 pub struct AgentState {
     pub code: String,
     pub host_addr: String,
+    pub host_room: Option<String>,
     pub monitor: usize,
     pub system_audio: bool,
     pub microphone: bool,
@@ -108,6 +113,7 @@ impl AgentState {
         Self {
             code: code.unwrap_or_default(),
             host_addr: "127.0.0.1:47800".to_owned(),
+            host_room: None,
             monitor: 0,
             system_audio: true,
             microphone: false,
@@ -159,6 +165,9 @@ pub struct DuoCastApp {
     pub last_test_pattern_upload: Instant,
     pub host_link: Option<HostLink>,
     pub agent_link: Option<AgentLink>,
+    pub discovery: Option<Discovery>,
+    pub discovered_hosts: Vec<DiscoveredHost>,
+    pub discovering: bool,
     pub pending_pair: Option<PendingPair>,
     pub host_listen_addr: Option<String>,
     pub remote_frame_size: Option<(u32, u32)>,
@@ -167,6 +176,7 @@ pub struct DuoCastApp {
     pub agent_link_sas: Option<String>,
     pub last_agent_submit: Instant,
     pub auto_approve: bool,
+    pub auto_join_discovered: bool,
     pub agent: AgentState,
     pub toast: Option<Toast>,
     pub banner: Option<UiError>,
@@ -243,6 +253,9 @@ impl DuoCastApp {
             last_test_pattern_upload: Instant::now(),
             host_link: None,
             agent_link: None,
+            discovery: None,
+            discovered_hosts: Vec::new(),
+            discovering: false,
             pending_pair: None,
             host_listen_addr: None,
             remote_frame_size: None,
@@ -251,6 +264,7 @@ impl DuoCastApp {
             agent_link_sas: None,
             last_agent_submit: Instant::now(),
             auto_approve: bootstrap.auto_approve,
+            auto_join_discovered: bootstrap.auto_join,
             agent: AgentState::new(bootstrap.agent_code),
             toast: None,
             banner: config_warning
@@ -296,6 +310,9 @@ impl DuoCastApp {
         if let Some(addr) = bootstrap.join_host {
             app.agent.host_addr = addr;
             app.connect_agent();
+        }
+        if bootstrap.discover {
+            app.start_discovery();
         }
         app
     }
@@ -535,6 +552,29 @@ impl DuoCastApp {
         );
     }
 
+    pub fn start_discovery(&mut self) {
+        if self.discovering {
+            return;
+        }
+        match Discovery::start(Duration::from_secs(2)) {
+            Ok(discovery) => {
+                self.discovery = Some(discovery);
+                self.discovering = true;
+                self.discovered_hosts.clear();
+                self.link_status = "Mencari Host di LAN…".to_owned();
+            }
+            Err(error) => {
+                self.toast(format!("Discovery gagal: {error}"), ToastKind::Error);
+            }
+        }
+    }
+
+    pub fn select_discovered(&mut self, host: &DiscoveredHost) {
+        self.agent.host_addr = host.addr.to_string();
+        self.agent.host_room = Some(host.room_id.clone());
+        self.link_status = format!("Host ditemukan: {}", host.addr);
+    }
+
     pub fn connect_agent(&mut self) {
         if self.agent_link.is_some() {
             return;
@@ -551,7 +591,8 @@ impl DuoCastApp {
             return;
         };
         let device = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Laptop".to_owned());
-        match AgentLink::connect(addr, String::new(), code, device) {
+        let room_id = self.agent.host_room.clone().unwrap_or_default();
+        match AgentLink::connect(addr, room_id, code, device) {
             Ok(link) => {
                 self.agent_link = Some(link);
                 self.agent_link_sas = None;
@@ -577,6 +618,29 @@ impl DuoCastApp {
     }
 
     fn sync_links(&mut self) {
+        let discovered = self
+            .discovery
+            .as_ref()
+            .and_then(|discovery| discovery.try_results());
+        if let Some(hosts) = discovered {
+            self.discovered_hosts = hosts;
+            self.discovering = false;
+            self.discovery = None;
+            self.link_status = if self.discovered_hosts.is_empty() {
+                "Tidak ada Host ditemukan di LAN".to_owned()
+            } else {
+                format!("{} Host ditemukan di LAN", self.discovered_hosts.len())
+            };
+            if self.auto_join_discovered
+                && self.agent_link.is_none()
+                && self.agent.code_is_valid()
+                && let Some(host) = self.discovered_hosts.first().cloned()
+            {
+                self.select_discovered(&host);
+                self.connect_agent();
+            }
+        }
+
         let host_events: Vec<HostEvent> = self
             .host_link
             .as_ref()

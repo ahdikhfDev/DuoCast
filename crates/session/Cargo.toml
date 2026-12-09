@@ -11,6 +11,8 @@ duocast-core.workspace = true
 duocast-protocol.workspace = true
 duocast-transport.workspace = true
 openh264 = "0.9"
+mdns-sd = "0.22"
+if-addrs = "0.15"
 tokio = { version = "1", features = ["rt", "time"] }
 thiserror.workspace = true
 tracing.workspace = true

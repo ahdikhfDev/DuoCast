@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod discovery;
+pub use discovery::{DiscoveredHost, Discovery};
+
 use duocast_core::ids::{new_pair_code, new_room_id};
 use duocast_protocol::VideoFlags;
 use duocast_transport::{
@@ -254,6 +257,7 @@ async fn host_loop(
     latest: Arc<Mutex<Option<RemoteFrame>>>,
     stop: Arc<AtomicBool>,
 ) {
+    let advertise_room = room.clone();
     let server = match HostServer::bind(bind, room, approver) {
         Ok(server) => server,
         Err(error) => {
@@ -267,6 +271,16 @@ async fn host_loop(
             let _ = events.send(HostEvent::Error(error.to_string()));
             return;
         }
+    };
+    // Loopback test sessions do not advertise on the LAN.
+    let mdns = if addr.ip().is_loopback() {
+        None
+    } else {
+        discovery::advertise(
+            &advertise_room.room_id,
+            &advertise_room.host_name,
+            addr.port(),
+        )
     };
     if events.send(HostEvent::Listening { addr }).is_err() {
         return;
@@ -365,6 +379,9 @@ async fn host_loop(
     // Let the endpoint driver flush the CONNECTION_CLOSE before the runtime
     // and its UDP socket are torn down.
     tokio::time::sleep(Duration::from_millis(100)).await;
+    if let Some(daemon) = &mdns {
+        let _ = daemon.shutdown();
+    }
 }
 
 struct InputFrame {

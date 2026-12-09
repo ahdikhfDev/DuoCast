@@ -1122,12 +1122,62 @@ pub fn agent(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                 ui.add_space(12.0);
                 widgets::section_heading(ui, "Koneksi ke Host");
                 ui.label(theme::muted("Alamat Host (IP:port)"));
-                ui.add(
+                let address = ui.add(
                     egui::TextEdit::singleline(&mut app.agent.host_addr)
                         .font(FontId::new(13.0, FontFamily::Monospace))
                         .desired_width(f32::INFINITY)
                         .hint_text("192.168.1.10:47800"),
                 );
+                if address.changed() {
+                    app.agent.host_room = None;
+                }
+                ui.horizontal(|ui| {
+                    if app.discovering {
+                        ui.spinner();
+                        ui.label(theme::muted("Mencari Host di LAN…"));
+                    } else if ui
+                        .add(
+                            egui::Button::new(theme::small("Cari Host LAN"))
+                                .fill(theme::PANEL_3)
+                                .stroke(Stroke::new(1.0, theme::LINE)),
+                        )
+                        .clicked()
+                    {
+                        app.start_discovery();
+                    }
+                    if let Some(room) = app.agent.host_room.clone() {
+                        ui.label(theme::muted(format!("Room {room}")));
+                    }
+                });
+                let discovered = app.discovered_hosts.clone();
+                if !discovered.is_empty() {
+                    egui::Frame::NONE
+                        .fill(theme::PANEL_2)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.label(theme::muted("Host ditemukan"));
+                            for host in discovered {
+                                let label = if host.host.is_empty() {
+                                    host.instance.clone()
+                                } else {
+                                    format!("{} · {}", host.host, host.addr)
+                                };
+                                let width = ui.available_width();
+                                if ui
+                                    .add(
+                                        egui::Button::new(theme::small(label))
+                                            .fill(theme::PANEL_3)
+                                            .stroke(Stroke::new(1.0, theme::LINE))
+                                            .min_size(Vec2::new(width, 0.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    app.select_discovered(&host);
+                                }
+                            }
+                        });
+                }
                 ui.add_space(4.0);
                 ui.label(theme::muted("Kode pairing"));
                 let response = ui.add(

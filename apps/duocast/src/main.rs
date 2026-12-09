@@ -32,6 +32,7 @@ use duocast_protocol::{
     crypto::{Direction, KeyPair, SessionCipher, SessionKeys},
     media::{VideoFlags, VideoFrame, VideoHeader},
 };
+use duocast_session::Discovery;
 use duocast_storage::Database;
 use duocast_transport::{AgentSession, AutoApprover, HostRoom, HostServer, JoinRoom};
 use duocast_ui::{Bootstrap, DuoCastApp, Screen};
@@ -88,6 +89,19 @@ fn run() -> anyhow::Result<()> {
             println!("Diagnostik ditulis ke {}", path.display());
         } else {
             println!("{report}");
+        }
+        return Ok(());
+    }
+
+    if cli.discover_test {
+        let report = discover_test()?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("tidak ada Host DuoCast ditemukan di LAN");
         }
         return Ok(());
     }
@@ -163,6 +177,8 @@ fn run() -> anyhow::Result<()> {
         host_pairing: cli.host_pairing,
         auto_approve: cli.auto_approve,
         join_host: cli.join_host.clone(),
+        discover: cli.discover,
+        auto_join: cli.auto_join,
     };
 
     let viewport = egui::ViewportBuilder::default()
@@ -485,6 +501,31 @@ fn capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
 /// that a self-capture screenshot produces.
 /// End-to-end QUIC check: Host + Agent in one process, pairing approval,
 /// encrypted control and one encrypted video frame.
+fn discover_test() -> anyhow::Result<serde_json::Value> {
+    let discovery = Discovery::start(Duration::from_secs(2))?;
+    let started = Instant::now();
+    let hosts = loop {
+        if let Some(hosts) = discovery.try_results() {
+            break hosts;
+        }
+        if started.elapsed() >= Duration::from_secs(4) {
+            break Vec::new();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    Ok(serde_json::json!({
+        "ok": !hosts.is_empty(),
+        "count": hosts.len(),
+        "hosts": hosts.iter().map(|host| serde_json::json!({
+            "name": host.host,
+            "instance": host.instance,
+            "addr": host.addr.to_string(),
+            "room": host.room_id,
+            "proto": host.protocol,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
 fn transport_test() -> anyhow::Result<serde_json::Value> {
     use std::sync::Arc;
 

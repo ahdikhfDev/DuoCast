@@ -86,6 +86,10 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub transport_test: bool,
 
+    /// Development helper: browse mDNS for DuoCast Hosts for ~2 seconds.
+    #[arg(long, hide = true)]
+    pub discover_test: bool,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,
@@ -101,6 +105,14 @@ pub struct Cli {
     /// Development helper: connect the Agent to this Host address on launch.
     #[arg(long, value_name = "ADDR", hide = true)]
     pub join_host: Option<String>,
+
+    /// Development helper: start mDNS discovery on launch.
+    #[arg(long, hide = true)]
+    pub discover: bool,
+
+    /// Development helper: connect to the first discovered Host automatically.
+    #[arg(long, hide = true)]
+    pub auto_join: bool,
 }
 
 impl Cli {
