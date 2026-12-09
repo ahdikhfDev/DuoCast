@@ -260,10 +260,23 @@ impl Slot {
 }
 
 fn is_fatal(error: &OutputError) -> bool {
-    matches!(
-        error,
-        OutputError::FfmpegNotFound(_) | OutputError::NoHardwareEncoder
-    )
+    match error {
+        OutputError::FfmpegNotFound(_) | OutputError::NoHardwareEncoder => true,
+        OutputError::Ffmpeg(message) => looks_like_auth_failure(message),
+        _ => false,
+    }
+}
+
+/// RTMP ingest rejections surface as FFmpeg log text. Treat explicit
+/// 401/403/Unauthorized/Forbidden responses as fatal so a wrong key does not
+/// spin through the reconnect backoff.
+fn looks_like_auth_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("authentication failed")
 }
 
 /// One FFmpeg process with the tee muxer. Used when more than one endpoint is
@@ -713,7 +726,11 @@ mod tests {
         assert!(is_fatal(&OutputError::FfmpegNotFound("ffmpeg".into())));
         assert!(is_fatal(&OutputError::NoHardwareEncoder));
         assert!(!is_fatal(&OutputError::Frame("x".into())));
-        assert!(!is_fatal(&OutputError::Ffmpeg("rtmp 401".into())));
+        assert!(!is_fatal(&OutputError::Ffmpeg("Connection refused".into())));
+        assert!(is_fatal(&OutputError::Ffmpeg(
+            "Server error: 401 Unauthorized".into()
+        )));
+        assert!(is_fatal(&OutputError::Ffmpeg("403 Forbidden".into())));
     }
 
     #[test]

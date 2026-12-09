@@ -80,7 +80,7 @@ audio_mix (48kHz stereo)
 - Stream key disimpan di OS keychain dengan key `destination/<profileId>/<destinationId>`; tidak pernah di config/TOML/log.
 - Tes koneksi: buka koneksi RTMP, kirim header, lalu tutup tanpa data (atau 1 frame hitam); jangan kirim ke platform saat tes? **Keputusan:** tes hanya DNS/TCP/TLS + `connect`, tidak publish; jika platform menolak key saat tes, tampilkan error.
 
-Implemented on 2026-12-09: 2-4 endpoints use one FFmpeg tee process (encode once, mux every slave). RTMP slaves set `onfail=ignore`, so one failure does not stop the others; a rejected slave is detected from the tee log and marked failed in the UI, but it is only re-added when Go Live restarts. The independent publisher with per-output reconnect remains for a single endpoint. Auth failures still look like generic network errors and retry up to 5 times when no recording is attached; explicit 401/403 classification is pending.
+Implemented on 2026-12-09: 2-4 endpoints use one FFmpeg tee process (encode once, mux every slave). RTMP slaves set `onfail=ignore`, so one failure does not stop the others; a rejected slave is detected from the tee log and marked failed in the UI, but it is only re-added when Go Live restarts. The independent publisher with per-output reconnect remains for a single endpoint. Explicit 401/403/Unauthorized responses are treated as fatal (wrong key does not loop); a platform auth test is still pending.
 
 ## Recording
 
