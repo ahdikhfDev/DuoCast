@@ -48,7 +48,7 @@ Aturan:
 - `--transport-test` membuktikan Host + Agent di satu mesin: SAS sama, 4 KiB frame terenkripsi diterima utuh, ping kontrol terenkripsi, sekitar 4 ms di loopback.
 - mDNS sudah jalan: Host mengiklankan `_duocast._udp.local.` (room/proto/host, tanpa pair code), Agent browse dan memilih alamat di subnet yang sama.
 - Kode pairing berlaku 10 menit; 5 percobaan salah per IP dalam 10 menit memblokir IP itu selama 10 menit. UI Host menampilkan countdown dan tombol “Kode baru”. Block list masih in-memory dan hilang saat Host restart.
-- Keyframe request, stats/bitrate loop dan relay belum. Encode H.264 masih software (OpenH264), belum NVENC/QSV/Media Foundation. Trusted-session resume dan TLS pinning belum.
+- Keyframe request sudah jalan: Host meminta saat sesi mulai/decode error, Agent memaksa IDR lewat OpenH264. Stats/RTT/bitrate loop dan relay belum. Encode H.264 masih software (OpenH264), belum NVENC/QSV/Media Foundation. Trusted-session resume dan TLS pinning belum.
 - Sertifikat TLS masih self-signed dan diterima Agent; autentikasi sesi saat ini bertumpu pada SAS X25519. Pinning certificate adalah hardening berikutnya.
 
 ## QUIC configuration

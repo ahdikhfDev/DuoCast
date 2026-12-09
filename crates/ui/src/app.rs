@@ -746,10 +746,17 @@ impl DuoCastApp {
                     width,
                     height,
                     bytes,
+                    keyframe,
                     ..
                 } => {
-                    self.link_status =
-                        format!("Mengirim {width}×{height} · {}", format_frame_size(bytes));
+                    self.link_status = format!(
+                        "Mengirim {width}×{height} · {}{}",
+                        format_frame_size(bytes),
+                        if keyframe { " · IDR" } else { "" }
+                    );
+                }
+                AgentEvent::KeyframeRequested { reason } => {
+                    self.link_status = format!("Keyframe diminta: {reason}");
                 }
                 AgentEvent::Reconnecting { attempt, delay_ms } => {
                     self.agent_link_sas = None;

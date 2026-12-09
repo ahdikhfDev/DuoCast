@@ -529,6 +529,13 @@ impl AgentSession {
         self.control.recv().await
     }
 
+    /// Move the control receive half to a background task. The main session
+    /// keeps the send half, so it can still send video while control messages
+    /// (for example `request_keyframe`) are read concurrently.
+    pub fn take_control_receiver(&mut self) -> Option<ControlReceiver> {
+        self.control.take_receiver()
+    }
+
     /// A `'static` future that resolves when the QUIC connection closes. It
     /// owns a cloned connection so it can be selected while the session sends.
     pub fn closed(&self) -> impl std::future::Future<Output = TransportError> + 'static {
@@ -625,12 +632,43 @@ impl HostSession {
     }
 }
 
+pub struct ControlReceiver {
+    recv: quinn::RecvStream,
+    cipher: SessionCipher,
+    counter: u32,
+}
+
+impl ControlReceiver {
+    pub async fn recv(&mut self) -> Result<ControlMessage, TransportError> {
+        let mut len = [0u8; 4];
+        self.recv
+            .read_exact(&mut len)
+            .await
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        let len = u32::from_be_bytes(len) as usize;
+        if len > MAX_CONTROL_MESSAGE + 4 + TAG_LEN {
+            return Err(TransportError::Pairing(
+                "control frame terlalu besar".into(),
+            ));
+        }
+        let mut sealed = vec![0u8; len];
+        self.recv
+            .read_exact(&mut sealed)
+            .await
+            .map_err(|error| TransportError::Stream(error.to_string()))?;
+        let frame = self.cipher.open(self.counter, CONTROL_AAD, &sealed)?;
+        self.counter = self
+            .counter
+            .checked_add(1)
+            .ok_or_else(|| TransportError::Pairing("control counter habis".into()))?;
+        Ok(decode_frame(&frame)?)
+    }
+}
+
 struct ControlChannel {
     send: quinn::SendStream,
-    recv: quinn::RecvStream,
+    receiver: Option<ControlReceiver>,
     send_cipher: CipherState,
-    recv_cipher: SessionCipher,
-    recv_counter: u32,
 }
 
 impl ControlChannel {
@@ -642,10 +680,12 @@ impl ControlChannel {
     ) -> Self {
         Self {
             send,
-            recv,
+            receiver: Some(ControlReceiver {
+                recv,
+                cipher: recv_cipher,
+                counter: 0,
+            }),
             send_cipher,
-            recv_cipher,
-            recv_counter: 0,
         }
     }
 
@@ -666,30 +706,15 @@ impl ControlChannel {
     }
 
     async fn recv(&mut self) -> Result<ControlMessage, TransportError> {
-        let mut len = [0u8; 4];
-        self.recv
-            .read_exact(&mut len)
+        self.receiver
+            .as_mut()
+            .ok_or(TransportError::Closed)?
+            .recv()
             .await
-            .map_err(|error| TransportError::Stream(error.to_string()))?;
-        let len = u32::from_be_bytes(len) as usize;
-        if len > MAX_CONTROL_MESSAGE + 4 + TAG_LEN {
-            return Err(TransportError::Pairing(
-                "control frame terlalu besar".into(),
-            ));
-        }
-        let mut sealed = vec![0u8; len];
-        self.recv
-            .read_exact(&mut sealed)
-            .await
-            .map_err(|error| TransportError::Stream(error.to_string()))?;
-        let frame = self
-            .recv_cipher
-            .open(self.recv_counter, CONTROL_AAD, &sealed)?;
-        self.recv_counter = self
-            .recv_counter
-            .checked_add(1)
-            .ok_or_else(|| TransportError::Pairing("control counter habis".into()))?;
-        Ok(decode_frame(&frame)?)
+    }
+
+    fn take_receiver(&mut self) -> Option<ControlReceiver> {
+        self.receiver.take()
     }
 }
 

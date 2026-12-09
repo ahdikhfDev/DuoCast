@@ -16,7 +16,7 @@ mod discovery;
 pub use discovery::{DiscoveredHost, Discovery};
 
 use duocast_core::ids::{new_pair_code, new_room_id};
-use duocast_protocol::VideoFlags;
+use duocast_protocol::{ControlMessage, VideoFlags};
 pub use duocast_transport::PAIRING_TTL;
 use duocast_transport::{
     AgentSession, HostRoom, HostServer, JoinRoom, PairRequest, PairingApprover, TransportError,
@@ -93,6 +93,10 @@ pub enum AgentEvent {
         width: u32,
         height: u32,
         bytes: usize,
+        keyframe: bool,
+    },
+    KeyframeRequested {
+        reason: String,
     },
     Reconnecting {
         attempt: usize,
@@ -153,6 +157,7 @@ pub struct HostLink {
     commands: Sender<HostCommand>,
     latest: Arc<Mutex<Option<RemoteFrame>>>,
     stop: Arc<AtomicBool>,
+    keyframe_request: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -176,6 +181,7 @@ impl HostLink {
         let (command_tx, command_rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
+        let keyframe_request = Arc::new(AtomicBool::new(false));
         let approver = Arc::new(UiApprover {
             events: event_tx.clone(),
             commands: Mutex::new(command_rx),
@@ -184,6 +190,7 @@ impl HostLink {
         let room_for_thread = room.clone();
         let latest_for_thread = Arc::clone(&latest);
         let stop_for_thread = Arc::clone(&stop);
+        let keyframe_for_thread = Arc::clone(&keyframe_request);
         let thread = std::thread::Builder::new()
             .name("duocast-host-link".into())
             .spawn(move || {
@@ -204,6 +211,7 @@ impl HostLink {
                     event_tx,
                     latest_for_thread,
                     stop_for_thread,
+                    keyframe_for_thread,
                 ));
             })
             .map_err(|error| SessionError::Thread(error.to_string()))?;
@@ -215,8 +223,13 @@ impl HostLink {
             commands: command_tx,
             latest,
             stop,
+            keyframe_request,
             thread: Some(thread),
         })
+    }
+
+    pub fn request_keyframe(&self) {
+        self.keyframe_request.store(true, Ordering::Release);
     }
 
     pub fn try_event(&self) -> Option<HostEvent> {
@@ -257,6 +270,7 @@ async fn host_loop(
     events: Sender<HostEvent>,
     latest: Arc<Mutex<Option<RemoteFrame>>>,
     stop: Arc<AtomicBool>,
+    keyframe_request: Arc<AtomicBool>,
 ) {
     let advertise_room = room.clone();
     let server = match HostServer::bind(bind, room, approver) {
@@ -307,6 +321,11 @@ async fn host_loop(
             device: session.peer().device_name.clone(),
             sas: session.sas().to_owned(),
         });
+        let _ = session
+            .send_control(&ControlMessage::RequestKeyframe {
+                reason: "session_start".into(),
+            })
+            .await;
         let mut decoder = match Decoder::new() {
             Ok(decoder) => decoder,
             Err(error) => {
@@ -318,6 +337,13 @@ async fn host_loop(
             if stop.load(Ordering::Acquire) {
                 session.close();
                 break;
+            }
+            if keyframe_request.swap(false, Ordering::AcqRel) {
+                let _ = session
+                    .send_control(&ControlMessage::RequestKeyframe {
+                        reason: "host".into(),
+                    })
+                    .await;
             }
             let video = tokio::select! {
                 result = session.recv_video() => Some(result),
@@ -364,6 +390,11 @@ async fn host_loop(
                     }
                     Err(error) => {
                         let _ = events.send(HostEvent::Error(format!("decode H.264: {error}")));
+                        let _ = session
+                            .send_control(&ControlMessage::RequestKeyframe {
+                                reason: "decode_error".into(),
+                            })
+                            .await;
                     }
                 },
                 Some(Err(error)) => {
@@ -527,7 +558,21 @@ async fn agent_loop(
                 {
                     return;
                 }
-                let session_result = run_agent_session(&mut session, &events, &input, &stop).await;
+                let keyframe = Arc::new(AtomicBool::new(false));
+                if let Some(mut control) = session.take_control_receiver() {
+                    let keyframe = Arc::clone(&keyframe);
+                    let events = events.clone();
+                    tokio::spawn(async move {
+                        while let Ok(message) = control.recv().await {
+                            if let ControlMessage::RequestKeyframe { reason } = message {
+                                keyframe.store(true, Ordering::Release);
+                                let _ = events.send(AgentEvent::KeyframeRequested { reason });
+                            }
+                        }
+                    });
+                }
+                let session_result =
+                    run_agent_session(&mut session, &events, &input, &stop, &keyframe).await;
                 if let Err(error) = session_result {
                     let _ = events.send(AgentEvent::Disconnected {
                         reason: error.to_string(),
@@ -567,6 +612,7 @@ async fn run_agent_session(
     events: &Sender<AgentEvent>,
     input: &Arc<Mutex<Option<InputFrame>>>,
     stop: &Arc<AtomicBool>,
+    keyframe: &Arc<AtomicBool>,
 ) -> Result<(), TransportError> {
     let started = Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_millis(1_000 / u64::from(TARGET_FPS)));
@@ -617,6 +663,9 @@ async fn run_agent_session(
             ));
             continue;
         }
+        if keyframe.swap(false, Ordering::AcqRel) {
+            encoder.force_intra_frame();
+        }
         let source = RgbaSliceU8::new(&frame.rgba, (usize_width, usize_height));
         let yuv = YUVBuffer::from_rgb_source(source);
         let encoded = match encoder.encode(&yuv) {
@@ -626,7 +675,8 @@ async fn run_agent_session(
                 continue;
             }
         };
-        let flags = if matches!(encoded.frame_type(), FrameType::IDR | FrameType::I) {
+        let keyframe_frame = matches!(encoded.frame_type(), FrameType::IDR | FrameType::I);
+        let flags = if keyframe_frame {
             VideoFlags::keyframe()
         } else {
             VideoFlags::empty()
@@ -646,6 +696,7 @@ async fn run_agent_session(
                     width: frame.width,
                     height: frame.height,
                     bytes: payload.len(),
+                    keyframe: keyframe_frame,
                 });
             }
             Err(error) => return Err(error),
@@ -788,6 +839,26 @@ mod tests {
         let frame = host.take_frame().expect("frame");
         assert_eq!((frame.width, frame.height), (96, 54));
         assert_eq!(frame.rgba.len(), 96 * 54 * 4);
+
+        // Drain the initial frame/request events, then ask for a fresh IDR.
+        while agent.try_event().is_some() {}
+        host.request_keyframe();
+        let requested = wait_agent(&agent, Duration::from_secs(3), |event| {
+            matches!(event, AgentEvent::KeyframeRequested { .. })
+        });
+        assert!(matches!(requested, AgentEvent::KeyframeRequested { .. }));
+        agent.submit_frame(96, 54, gradient(96, 54));
+        let sent = wait_agent(&agent, Duration::from_secs(3), |event| {
+            matches!(
+                event,
+                AgentEvent::FrameSent {
+                    keyframe: true,
+                    frame_id,
+                    ..
+                } if *frame_id >= 1
+            )
+        });
+        assert!(matches!(sent, AgentEvent::FrameSent { keyframe: true, .. }));
     }
 
     #[test]

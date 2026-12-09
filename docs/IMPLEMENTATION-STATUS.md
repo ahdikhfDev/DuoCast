@@ -203,7 +203,8 @@ total             122 passed, 0 failed
 | Pairing expiry + rate limit | **Done** | Room TTL 10 min → `ROOM_EXPIRED`; 5 wrong attempts per IP in 10 min → 10 min `RATE_LIMITED` block; Host UI shows a countdown and “Kode baru”. Tests: `room_expires_after_ttl`, `five_wrong_codes_block_the_ip` |
 | mDNS discovery | **Done** | Host advertises `_duocast._udp.local.` with room/proto/host; Agent browses, prefers an address on its own subnet, and fills IP + room in the UI. Pair code is not advertised. |
 | Discovery test | **Done** | `--discover-test` found `THIRTY` at `192.168.1.200:47800`, room `D6P27N4A508D`, proto 1 |
-| Keyframe request / stats / bitrate loop | Not done | protocol messages exist, scheduler does not |
+| Keyframe request | **Done** | Host sends `request_keyframe` on session start and decode error; Agent receives it on a background control task, forces an OpenH264 IDR, and the UI shows `IDR` on the next frame |
+| RTT stats / bitrate loop | Not done | protocol messages exist, scheduler does not |
 | Hardware H.264 (NVENC/QSV/MF) | Not done | OpenH264 software currently; local FFmpeg has `h264_mf`, `h264_nvenc`, `h264_qsv`, but no FFmpeg is linked and the GPL x264 path is avoided |
 | Relay forwarding | Not done | Phase 7 skeleton only |
 
@@ -274,7 +275,7 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | Shared-texture import on DX12/non-Vulkan | Only the Vulkan D3D11 import is implemented; other backends use the 960×540 CPU path | Phase 3 follow-up |
 | Adapter LUID matching | `PowerPreference::LowPower` is a heuristic; mismatched wgpu/WGC adapters fall back to CPU | Phase 3 follow-up |
 | Window capture / DXGI fallback | Monitor WGC only, unchanged from Phase 2 | Phase 2/4 follow-up |
-| Keyframe/stats/bitrate loop | mDNS, manual IP and reconnect work; keyframe/stats do not | Phase 4 |
+| RTT/stats/bitrate loop | mDNS, manual IP, reconnect and keyframe requests work; stats/bitrate do not | Phase 4 |
 | Hardware H.264 + keyframe request loop | Software OpenH264 works; NVENC/QSV/MF and keyframe requests are not wired | Phase 4 / 6 |
 | Relay forwarding across NAT | Skeleton only | Phase 7 |
 | Opus transport, jitter buffer, clock sync, mixer DSP | Capture levels only; no encoded media or mix | Phase 5 |
@@ -306,7 +307,7 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 ## Next phase — finish Phase 4
 
 1. Move H.264 to a hardware encoder (Media Foundation / NVENC / QSV first; keep the GPL `libx264` path out of the shipped build) and feed the existing uni-stream framing.
-2. Add keyframe requests and the stats/bitrate loop; replace repeated reconnect approval with a trusted-session resume token and pin the TLS certificate after first trust.
+2. Add the RTT/stats/bitrate loop; replace repeated reconnect approval with a trusted-session resume token and pin the TLS certificate after first trust.
 3. Feed the Agent's GPU shared texture or a hardware encoder surface directly so preview/encode do not drop back to CPU.
 4. Add monitor hotplug/source-lost recovery while the output stays alive.
 5. Keep the test-pattern and WASAPI paths for deterministic CI.
