@@ -7,13 +7,13 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub mod live;
 
@@ -82,6 +82,83 @@ impl Default for AudioSettings {
             bitrate_kbps: 160,
         }
     }
+}
+
+/// Result of a non-publishing connectivity check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointTest {
+    pub url: String,
+    pub address: String,
+    pub secure: bool,
+    pub latency_ms: u128,
+}
+
+/// Resolve and open a TCP connection to an RTMP/RTMPS ingest. This deliberately
+/// stops before the RTMP handshake, so it never publishes and never proves a
+/// stream key.
+pub fn test_rtmp_endpoint(url: &str, timeout: Duration) -> Result<EndpointTest, String> {
+    let (host, port, secure) = rtmp_host_port(url)?;
+    let addrs = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|error| format!("DNS gagal untuk {host}: {error}"))?;
+    let started = Instant::now();
+    let mut last_error = String::from("tidak ada alamat dari DNS");
+    for address in addrs {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(EndpointTest {
+                    url: url.to_owned(),
+                    address: address.to_string(),
+                    secure,
+                    latency_ms: started.elapsed().as_millis(),
+                });
+            }
+            Err(error) => last_error = format!("{address}: {error}"),
+        }
+    }
+    Err(format!("tidak bisa terhubung: {last_error}"))
+}
+
+/// Parse `rtmp://host[:port]`, `rtmps://host[:port]`, IPv6 in brackets and
+/// userinfo. TLS is not negotiated here; `secure` only reflects the scheme.
+fn rtmp_host_port(url: &str) -> Result<(String, u16, bool), String> {
+    let trimmed = url.trim();
+    let (rest, secure, default_port) = if let Some(rest) = trimmed.strip_prefix("rtmp://") {
+        (rest, false, 1935)
+    } else if let Some(rest) = trimmed.strip_prefix("rtmps://") {
+        (rest, true, 443)
+    } else {
+        return Err("URL harus diawali rtmp:// atau rtmps://".into());
+    };
+    let authority = rest
+        .split(['/', '?'])
+        .next()
+        .unwrap_or(rest)
+        .rsplit('@')
+        .next()
+        .unwrap_or(rest);
+    if authority.is_empty() {
+        return Err("host kosong".into());
+    }
+    if let Some(inner) = authority.strip_prefix('[') {
+        let end = inner.find(']').ok_or("alamat IPv6 tidak lengkap")?;
+        let host = &inner[..end];
+        let port_part = &inner[end + 1..];
+        let port = match port_part.strip_prefix(':') {
+            Some(value) => value
+                .parse()
+                .map_err(|_| format!("port tidak valid: {value}"))?,
+            None => default_port,
+        };
+        return Ok((host.to_owned(), port, secure));
+    }
+    if let Some((host, port_value)) = authority.rsplit_once(':')
+        && let Ok(port) = port_value.parse::<u16>()
+    {
+        return Ok((host.to_owned(), port, secure));
+    }
+    Ok((authority.to_owned(), default_port, secure))
 }
 
 struct AudioSink {
@@ -555,5 +632,55 @@ mod tests {
             "[f=flv:onfail=ignore]rtmp://host/app/key|[f=matroska:onfail=ignore]C\\:/Users/me/rec.mkv|[f=flv:onfail=ignore]./tmp/out.flv"
         );
         assert!(build_tee_spec(&[OutputTarget::File("one.flv".into())]).is_err());
+    }
+
+    #[test]
+    fn parses_rtmp_and_rtmps_endpoints() {
+        assert_eq!(
+            rtmp_host_port("rtmp://a.rtmp.youtube.com/live2").unwrap(),
+            ("a.rtmp.youtube.com".to_owned(), 1935, false)
+        );
+        assert_eq!(
+            rtmp_host_port("rtmps://live.twitch.tv/app").unwrap(),
+            ("live.twitch.tv".to_owned(), 443, true)
+        );
+        assert_eq!(
+            rtmp_host_port("rtmp://127.0.0.1:1936/live/test").unwrap(),
+            ("127.0.0.1".to_owned(), 1936, false)
+        );
+        assert_eq!(
+            rtmp_host_port("rtmp://user:secret@host/app").unwrap(),
+            ("host".to_owned(), 1935, false)
+        );
+        assert_eq!(
+            rtmp_host_port("rtmp://[::1]:1936/live").unwrap(),
+            ("::1".to_owned(), 1936, false)
+        );
+        assert!(rtmp_host_port("https://example.com").is_err());
+        assert!(rtmp_host_port("rtmp://").is_err());
+    }
+
+    #[test]
+    fn tcp_probe_reports_a_reachable_listener_and_a_closed_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ok = test_rtmp_endpoint(
+            &format!("rtmp://127.0.0.1:{port}/live/test"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(ok.address, format!("127.0.0.1:{port}"));
+        drop(listener);
+
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert!(
+            test_rtmp_endpoint(
+                &format!("rtmp://127.0.0.1:{closed_port}/live/test"),
+                Duration::from_millis(300)
+            )
+            .is_err()
+        );
     }
 }

@@ -4,6 +4,7 @@
 //! and RTMP encoding appear in later phases; the UI labels that boundary instead of
 //! pretending a stream is running.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -89,6 +90,13 @@ pub enum ToastKind {
     Error,
 }
 
+/// Background TCP reachability test for a destination row.
+pub struct DestinationTest {
+    pub receiver: Option<std::sync::mpsc::Receiver<Result<duocast_output::EndpointTest, String>>>,
+    pub result: Option<Result<duocast_output::EndpointTest, String>>,
+    pub started: Instant,
+}
+
 #[derive(Debug, Clone)]
 pub struct Toast {
     pub message: String,
@@ -146,6 +154,7 @@ pub struct DuoCastApp {
     pub scene_summaries: Vec<SceneSummary>,
     pub scene_dirty: bool,
     pub destinations: Vec<Destination>,
+    pub destination_tests: HashMap<String, DestinationTest>,
     pub mode: AppMode,
     pub screen: Screen,
     pub phase: AppPhase,
@@ -184,6 +193,8 @@ pub struct DuoCastApp {
     pub live_dropped_audio_frames: u64,
     pub live_last_frame_at: Instant,
     pub live_session_id: Option<i64>,
+    pub disk_check_at: Instant,
+    pub disk_warned: bool,
     pub host_link: Option<HostLink>,
     pub agent_link: Option<AgentLink>,
     pub discovery: Option<Discovery>,
@@ -253,6 +264,7 @@ impl DuoCastApp {
             scene_summaries: Vec::new(),
             scene_dirty: false,
             destinations: Vec::new(),
+            destination_tests: HashMap::new(),
             mode: bootstrap.mode,
             screen: bootstrap.screen.unwrap_or(if config_warning.is_some() {
                 Screen::Host
@@ -295,6 +307,8 @@ impl DuoCastApp {
             live_dropped_audio_frames: 0,
             live_last_frame_at: Instant::now(),
             live_session_id: None,
+            disk_check_at: Instant::now(),
+            disk_warned: false,
             host_link: None,
             agent_link: None,
             discovery: None,
@@ -454,6 +468,121 @@ impl DuoCastApp {
 
     pub fn enabled_output_count(&self) -> usize {
         self.destinations.iter().filter(|d| d.enabled).count()
+    }
+
+    /// Start a non-publishing TCP test for one destination. One test per row is
+    /// kept; clicking again while it runs is ignored.
+    pub fn start_destination_test(&mut self, destination: &Destination) {
+        if self
+            .destination_tests
+            .get(&destination.id)
+            .is_some_and(|test| test.receiver.is_some())
+        {
+            return;
+        }
+        let url = destination.rtmp_url.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(duocast_output::test_rtmp_endpoint(
+                &url,
+                Duration::from_secs(3),
+            ));
+        });
+        self.destination_tests.insert(
+            destination.id.clone(),
+            DestinationTest {
+                receiver: Some(receiver),
+                result: None,
+                started: Instant::now(),
+            },
+        );
+    }
+
+    fn poll_destination_tests(&mut self) {
+        let mut finished = Vec::new();
+        for (id, test) in &mut self.destination_tests {
+            let Some(receiver) = &test.receiver else {
+                continue;
+            };
+            match receiver.try_recv() {
+                Ok(result) => {
+                    test.result = Some(result.clone());
+                    test.receiver = None;
+                    finished.push((id.clone(), result));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    test.receiver = None;
+                }
+            }
+        }
+        for (id, result) in finished {
+            let name = self
+                .destinations
+                .iter()
+                .find(|destination| destination.id == id)
+                .map(|destination| destination.name.clone())
+                .unwrap_or_else(|| "Tujuan".to_owned());
+            match result {
+                Ok(test) => self.toast(
+                    format!("{name}: TCP {} ms ({})", test.latency_ms, test.address),
+                    ToastKind::Success,
+                ),
+                Err(error) => {
+                    self.toast(format!("{name}: koneksi gagal — {error}"), ToastKind::Error)
+                }
+            }
+        }
+    }
+
+    fn poll_disk_warning(&mut self) {
+        if self.live.is_none() || !self.config.recording.enabled {
+            self.disk_warned = false;
+            return;
+        }
+        if self.disk_check_at.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.disk_check_at = Instant::now();
+        let directory = self
+            .config
+            .recording
+            .directory
+            .clone()
+            .unwrap_or_else(|| self.paths.recordings_dir.clone());
+        let Some(free) = free_disk_bytes(&directory) else {
+            return;
+        };
+        let gib = free as f64 / (1024.0 * 1024.0 * 1024.0);
+        if free < 500 * 1024 * 1024 {
+            if !self.disk_warned {
+                self.disk_warned = true;
+                self.toast(
+                    format!(
+                        "Rekaman: sisa disk {gib:.2} GB. Stream tetap jalan; rekaman bisa berhenti."
+                    ),
+                    ToastKind::Error,
+                );
+                if let Some(id) = self.live_session_id
+                    && let Some(db) = self.db.as_mut()
+                {
+                    let _ = db.log_event(
+                        id,
+                        "error",
+                        "RECORDING_DISK_LOW",
+                        &format!("free {gib:.2} GB"),
+                    );
+                }
+            }
+        } else if free < 5 * 1024 * 1024 * 1024 && !self.disk_warned {
+            self.disk_warned = true;
+            self.toast(
+                format!("Rekaman: sisa disk {gib:.1} GB (di bawah 5 GB)."),
+                ToastKind::Warning,
+            );
+        } else if free > 6 * 1024 * 1024 * 1024 {
+            self.disk_warned = false;
+        }
     }
 
     pub fn open_settings(&mut self) {
@@ -2011,12 +2140,27 @@ impl Drop for DuoCastApp {
 impl eframe::App for DuoCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if ctx.input(|input| input.viewport().close_requested())
+            && self.live.is_some()
+            && self.screenshot.is_none()
+        {
+            // Do not kill an active stream from the window X. The user must
+            // press Stop; the window minimizes to the taskbar instead.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            self.toast(
+                "Go Live tetap berjalan. Tekan Stop untuk menghentikan; tutup lagi setelahnya.",
+                ToastKind::Info,
+            );
+        }
         self.tick(&ctx);
         self.poll_audio_devices();
         self.poll_monitors();
         self.sync_capture(&ctx);
         self.sync_links();
         self.poll_live_status();
+        self.poll_destination_tests();
+        self.poll_disk_warning();
         self.update_compositor();
         self.handle_shortcuts(&ctx);
         self.top_bar(ui);

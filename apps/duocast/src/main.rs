@@ -113,6 +113,32 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Some(url) = &cli.connection_test {
+        let report = connection_test(url);
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("connection test gagal: endpoint tidak bisa dihubungi");
+        }
+        return Ok(());
+    }
+
+    if cli.connection_self_test {
+        let report = connection_self_test()?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("connection self-test gagal");
+        }
+        return Ok(());
+    }
+
     if cli.output_test {
         let report = output_test(&cli)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -647,12 +673,46 @@ fn capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     Ok(report)
 }
 
-/// End-to-end proof of the zero-copy path: WGC writes a D3D11 shared texture,
-/// wgpu imports it as a Vulkan texture, the compositor draws it, and the
-/// resulting program texture is read back. This avoids the UI feedback loop
-/// that a self-capture screenshot produces.
-/// End-to-end QUIC check: Host + Agent in one process, pairing approval,
-/// encrypted control and one encrypted video frame.
+/// TCP reachability check for an ingest URL; it never sends the RTMP handshake
+/// or publishes media.
+fn connection_test(url: &str) -> serde_json::Value {
+    match duocast_output::test_rtmp_endpoint(url, Duration::from_secs(3)) {
+        Ok(test) => serde_json::json!({
+            "ok": true,
+            "url": test.url,
+            "address": test.address,
+            "secure": test.secure,
+            "latency_ms": test.latency_ms,
+            "note": "TCP only; the RTMP handshake is not sent and the stream key is not verified",
+        }),
+        Err(error) => serde_json::json!({
+            "ok": false,
+            "url": url,
+            "error": error,
+        }),
+    }
+}
+
+fn connection_self_test() -> anyhow::Result<serde_json::Value> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let reachable = connection_test(&format!("rtmp://127.0.0.1:{port}/live/test"));
+    drop(listener);
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let closed_port = closed.local_addr()?.port();
+    drop(closed);
+    let blocked = connection_test(&format!("rtmp://127.0.0.1:{closed_port}/live/test"));
+
+    Ok(serde_json::json!({
+        "ok": reachable["ok"] == true && blocked["ok"] == false,
+        "reachable": reachable,
+        "closed": blocked,
+    }))
+}
+
+/// Encode a deterministic pattern with the selected hardware encoder and verify
+/// the resulting H.264/AAC file with ffprobe.
 fn output_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     let path = cli.output_test_save.clone();
     if path.exists() {

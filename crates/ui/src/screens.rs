@@ -13,7 +13,7 @@ use duocast_core::state::AppMode;
 use duocast_core::stats::{format_kbps, total_upload_kbps};
 use duocast_storage::Destination;
 
-use crate::app::{DuoCastApp, Screen, ToastKind};
+use crate::app::{DestinationTest, DuoCastApp, Screen, ToastKind};
 use crate::preview;
 use crate::theme;
 use crate::widgets::{self, SourceIcon};
@@ -646,8 +646,17 @@ pub fn host_right(app: &mut DuoCastApp, ui: &mut egui::Ui) {
             } else {
                 let mut toggle: Option<(String, bool)> = None;
                 let mut edit: Option<Destination> = None;
+                let mut test: Option<String> = None;
                 for destination in &app.destinations {
-                    if output_row(ui, destination, &mut toggle, &mut edit) {
+                    let result = app.destination_tests.get(&destination.id);
+                    if output_row(
+                        ui,
+                        destination,
+                        result,
+                        &mut toggle,
+                        &mut edit,
+                        &mut test,
+                    ) {
                         // handled below
                     }
                 }
@@ -662,6 +671,12 @@ pub fn host_right(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                     }
                 if let Some(destination) = edit {
                     app.open_destination_editor(Some(&destination));
+                }
+                if let Some(id) = test
+                    && let Some(destination) =
+                        app.destinations.iter().find(|d| d.id == id).cloned()
+                {
+                    app.start_destination_test(&destination);
                 }
             }
 
@@ -766,8 +781,10 @@ pub fn host_right(app: &mut DuoCastApp, ui: &mut egui::Ui) {
 fn output_row(
     ui: &mut egui::Ui,
     destination: &Destination,
+    test: Option<&DestinationTest>,
     toggle: &mut Option<(String, bool)>,
     edit: &mut Option<Destination>,
+    test_clicked: &mut Option<String>,
 ) -> bool {
     let mut row_changed = false;
     egui::Frame::NONE
@@ -798,6 +815,46 @@ fn output_row(
                         .clicked()
                     {
                         *edit = Some(destination.clone());
+                        row_changed = true;
+                    }
+                    if test.is_some_and(|test| test.receiver.is_some()) {
+                        ui.label(theme::muted("tes…"));
+                    } else if let Some(result) = test.and_then(|test| test.result.as_ref()) {
+                        match result {
+                            Ok(probe) => {
+                                ui.label(
+                                    egui::RichText::new(format!("TCP {} ms", probe.latency_ms))
+                                        .font(FontId::new(10.5, FontFamily::Monospace))
+                                        .color(theme::SUCCESS),
+                                )
+                                .on_hover_text(format!(
+                                    "{}{}; TCP only, tidak publish",
+                                    probe.address,
+                                    if probe.secure {
+                                        " (TLS belum diuji)"
+                                    } else {
+                                        ""
+                                    }
+                                ));
+                            }
+                            Err(error) => {
+                                ui.label(
+                                    egui::RichText::new("gagal")
+                                        .font(FontId::new(10.5, FontFamily::Monospace))
+                                        .color(theme::LIVE),
+                                )
+                                .on_hover_text(error);
+                            }
+                        }
+                    } else if ui
+                        .add(
+                            egui::Button::new(theme::small("Tes"))
+                                .fill(theme::PANEL_2)
+                                .stroke(Stroke::new(1.0, theme::LINE)),
+                        )
+                        .clicked()
+                    {
+                        *test_clicked = Some(destination.id.clone());
                         row_changed = true;
                     }
                 });

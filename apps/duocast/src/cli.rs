@@ -203,6 +203,14 @@ pub struct Cli {
     #[arg(long)]
     pub recovery_test: bool,
 
+    /// Test TCP reachability of an RTMP URL without publishing.
+    #[arg(long, value_name = "URL")]
+    pub connection_test: Option<String>,
+
+    /// Self-test: local listener reachable plus a closed port rejected.
+    #[arg(long)]
+    pub connection_self_test: bool,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,

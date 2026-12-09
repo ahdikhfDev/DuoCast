@@ -82,6 +82,8 @@ audio_mix (48kHz stereo)
 
 Implemented on 2026-12-09: 2-4 endpoints use one FFmpeg tee process (encode once, mux every slave). RTMP slaves set `onfail=ignore`, so one failure does not stop the others; a rejected slave is detected from the tee log and gets its own recovery publisher (a second encode only for that output), while the healthy outputs stay on the shared encode. `--recovery-test` killed and restarted a listener mid-stream: the healthy output kept all 210 frames and the recovered output received 150 frames. A recording slave is never retried (a restart would truncate it). Explicit 401/403/Unauthorized responses are treated as fatal (wrong key does not loop); a platform auth test is still pending.
 
+Connection test: the destination row has a `Tes` button and `--connection-test <url>` resolves the host and opens a TCP connection with a 3 s timeout. It never sends the RTMP handshake, so it publishes nothing and does not validate the key. Closing the window while live cancels the close and minimizes to the taskbar instead of stopping the stream; a real tray icon is not implemented.
+
 ## Recording
 
 - Format: MKV default (aman crash), MP4 fragmented opsional.
