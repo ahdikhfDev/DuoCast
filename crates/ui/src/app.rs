@@ -180,6 +180,7 @@ pub struct DuoCastApp {
     pub host_started_at: Instant,
     pub host_trusted_peer: bool,
     pub host_rtt_ms: Option<u32>,
+    pub host_av_skew_us: Option<i64>,
     pub host_peer_stats: Option<(u32, f32)>,
     pub host_target_kbps: Option<u32>,
     pub remote_frame_size: Option<(u32, u32)>,
@@ -282,6 +283,7 @@ impl DuoCastApp {
             host_started_at: Instant::now(),
             host_trusted_peer: false,
             host_rtt_ms: None,
+            host_av_skew_us: None,
             host_peer_stats: None,
             host_target_kbps: None,
             remote_frame_size: None,
@@ -541,6 +543,7 @@ impl DuoCastApp {
                 self.host_started_at = Instant::now();
                 self.host_trusted_peer = false;
                 self.host_rtt_ms = None;
+                self.host_av_skew_us = None;
                 self.host_peer_stats = None;
                 self.host_target_kbps = None;
                 self.link_status = "Menunggu Agent…".to_owned();
@@ -561,6 +564,7 @@ impl DuoCastApp {
         self.host_listen_addr = None;
         self.host_trusted_peer = false;
         self.host_rtt_ms = None;
+        self.host_av_skew_us = None;
         self.host_peer_stats = None;
         self.host_target_kbps = None;
         self.remote_frame_size = None;
@@ -681,6 +685,7 @@ impl DuoCastApp {
             .as_ref()
             .map(|link| link.audio_level())
             .unwrap_or_default();
+        self.host_av_skew_us = self.host_link.as_ref().and_then(|link| link.av_skew_us());
         if self.host_link.is_some()
             && !self.host_trusted_peer
             && self.host_started_at.elapsed() >= duocast_session::PAIRING_TTL
@@ -798,6 +803,7 @@ impl DuoCastApp {
                     self.link_status = format!("Agent terputus: {reason}");
                     self.remote_frame_size = None;
                     self.host_rtt_ms = None;
+                    self.host_av_skew_us = None;
                     self.host_peer_stats = None;
                     self.host_target_kbps = None;
                     if let Some(compositor) = self.compositor.as_mut() {
@@ -1575,6 +1581,11 @@ impl DuoCastApp {
                         .unwrap_or_else(|| "—".to_owned());
                     widgets::stat_pill(ui, "RTT", &rtt, false);
                     widgets::stat_pill(ui, "Bitrate", &bitrate, false);
+                    let av = self
+                        .host_av_skew_us
+                        .map(|us| format!("{:+.0} ms", us as f64 / 1000.0))
+                        .unwrap_or_else(|| "—".to_owned());
+                    widgets::stat_pill(ui, "AV", &av, false);
                     widgets::stat_pill(ui, "Drop", "0", false);
                     widgets::stat_pill(ui, "CPU", "—", false);
                     widgets::stat_pill(ui, "GPU", "—", false);

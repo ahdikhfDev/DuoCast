@@ -486,6 +486,9 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                                     linear_to_db(app.remote_audio_levels.rms)
                                 ));
                             }
+                            if let Some(skew) = app.host_av_skew_us {
+                                parts.push(format!("AV {:+.0} ms", skew as f64 / 1000.0));
+                            }
                             ui.label(theme::muted(parts.join(" · ")));
                         }
                         ui.add_space(6.0);

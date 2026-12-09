@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -38,6 +38,7 @@ pub const VIDEO_BITRATE_BPS: u32 = 4_000_000;
 pub const MIN_VIDEO_KBPS: u32 = 800;
 pub const MAX_VIDEO_KBPS: u32 = VIDEO_BITRATE_BPS / 1_000;
 const MAX_AUDIO_SAMPLES: usize = 48_000 * 2 * 2;
+const LATENCY_UNSET: i64 = i64::MIN;
 
 /// Small RTT/fps-driven bitrate controller for the Agent preview. It is
 /// intentionally conservative: drop fast, recover slowly, and never below
@@ -244,6 +245,9 @@ pub struct HostLink {
     audio_pcm: Arc<Mutex<VecDeque<f32>>>,
     audio_level: Arc<Mutex<Levels>>,
     audio_plc: Arc<AtomicU64>,
+    clock_offset: Arc<AtomicI64>,
+    video_latency: Arc<AtomicI64>,
+    audio_latency: Arc<AtomicI64>,
     stop: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
     kick_peer: Arc<AtomicBool>,
@@ -273,6 +277,9 @@ impl HostLink {
         let audio_pcm = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_AUDIO_SAMPLES)));
         let audio_level = Arc::new(Mutex::new(Levels::default()));
         let audio_plc = Arc::new(AtomicU64::new(0));
+        let clock_offset = Arc::new(AtomicI64::new(0));
+        let video_latency = Arc::new(AtomicI64::new(LATENCY_UNSET));
+        let audio_latency = Arc::new(AtomicI64::new(LATENCY_UNSET));
         let stop = Arc::new(AtomicBool::new(false));
         let keyframe_request = Arc::new(AtomicBool::new(false));
         let kick_peer = Arc::new(AtomicBool::new(false));
@@ -287,6 +294,9 @@ impl HostLink {
         let audio_for_thread = Arc::clone(&audio_pcm);
         let audio_level_for_thread = Arc::clone(&audio_level);
         let audio_plc_for_thread = Arc::clone(&audio_plc);
+        let clock_for_thread = Arc::clone(&clock_offset);
+        let video_latency_for_thread = Arc::clone(&video_latency);
+        let audio_latency_for_thread = Arc::clone(&audio_latency);
         let stop_for_thread = Arc::clone(&stop);
         let keyframe_for_thread = Arc::clone(&keyframe_request);
         let kick_for_thread = Arc::clone(&kick_peer);
@@ -313,6 +323,9 @@ impl HostLink {
                     audio_for_thread,
                     audio_level_for_thread,
                     audio_plc_for_thread,
+                    clock_for_thread,
+                    video_latency_for_thread,
+                    audio_latency_for_thread,
                     stop_for_thread,
                     keyframe_for_thread,
                     kick_for_thread,
@@ -330,6 +343,9 @@ impl HostLink {
             audio_pcm,
             audio_level,
             audio_plc,
+            clock_offset,
+            video_latency,
+            audio_latency,
             stop,
             keyframe_request,
             kick_peer,
@@ -381,6 +397,23 @@ impl HostLink {
         self.audio_plc.load(Ordering::Relaxed)
     }
 
+    /// Estimated Agent-clock minus Host-clock offset in microseconds.
+    pub fn clock_offset_us(&self) -> i64 {
+        self.clock_offset.load(Ordering::Acquire)
+    }
+
+    /// Video arrival latency minus audio arrival latency, in microseconds.
+    /// Positive means video arrived later than audio.
+    pub fn av_skew_us(&self) -> Option<i64> {
+        let video = self.video_latency.load(Ordering::Acquire);
+        let audio = self.audio_latency.load(Ordering::Acquire);
+        if video == LATENCY_UNSET || audio == LATENCY_UNSET {
+            None
+        } else {
+            Some(video - audio)
+        }
+    }
+
     /// Drain decoded remote audio: interleaved stereo f32 at 48 kHz.
     pub fn take_audio_pcm(&self) -> Vec<f32> {
         let mut ring = self
@@ -417,6 +450,9 @@ async fn host_loop(
     audio_pcm: Arc<Mutex<VecDeque<f32>>>,
     audio_level: Arc<Mutex<Levels>>,
     audio_plc: Arc<AtomicU64>,
+    clock_offset: Arc<AtomicI64>,
+    video_latency: Arc<AtomicI64>,
+    audio_latency: Arc<AtomicI64>,
     stop: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
     kick_peer: Arc<AtomicBool>,
@@ -483,6 +519,7 @@ async fn host_loop(
             let stop = Arc::clone(&stop);
             let keyframe_request = Arc::clone(&keyframe_request);
             let force_bitrate = Arc::clone(&force_bitrate);
+            let clock_offset = Arc::clone(&clock_offset);
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -547,6 +584,10 @@ async fn host_loop(
                                     let rtt_ms =
                                         u32::try_from(rtt_us / 1_000).unwrap_or(u32::MAX);
                                     last_rtt_ms = rtt_ms;
+                                    clock_offset.store(
+                                        clock_offset_us(t0, t1, t2, now),
+                                        Ordering::Release,
+                                    );
                                     let _ = events.send(HostEvent::Latency { rtt_ms });
                                     let _ = control_sender
                                         .send(&ControlMessage::Stats {
@@ -625,6 +666,9 @@ async fn host_loop(
             }
         };
         let mut audio_jitter = JitterBuffer::new(3);
+        let media_clock = Instant::now();
+        video_latency.store(LATENCY_UNSET, Ordering::Release);
+        audio_latency.store(LATENCY_UNSET, Ordering::Release);
         let mut next_audio_seq: Option<u32> = None;
         if let Ok(mut ring) = audio_pcm.lock() {
             ring.clear();
@@ -661,50 +705,64 @@ async fn host_loop(
                 _ = tokio::time::sleep(Duration::from_millis(500)) => None,
             };
             match media {
-                Some(Ok(MediaPacket::Video(header, payload))) => match decoder.decode(&payload) {
-                    Ok(Some(yuv)) => {
-                        let (width, height) = yuv.dimensions();
-                        let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height))
-                        else {
-                            let _ =
-                                events.send(HostEvent::Error("dimensi H.264 di luar batas".into()));
-                            continue;
-                        };
-                        let mut rgba = vec![0u8; width as usize * height as usize * 4];
-                        yuv.write_rgba8(&mut rgba);
-                        sequence += 1;
-                        let bytes = payload.len();
-                        *latest.lock().unwrap_or_else(|poison| poison.into_inner()) =
-                            Some(RemoteFrame {
+                Some(Ok(MediaPacket::Video(header, payload))) => {
+                    let actual_us = media_clock.elapsed().as_micros() as i64;
+                    let mapped_us =
+                        header.timestamp_us as i64 - clock_offset.load(Ordering::Acquire);
+                    video_latency.store(actual_us - mapped_us, Ordering::Release);
+                    match decoder.decode(&payload) {
+                        Ok(Some(yuv)) => {
+                            let (width, height) = yuv.dimensions();
+                            let (Ok(width), Ok(height)) =
+                                (u32::try_from(width), u32::try_from(height))
+                            else {
+                                let _ = events
+                                    .send(HostEvent::Error("dimensi H.264 di luar batas".into()));
+                                continue;
+                            };
+                            let mut rgba = vec![0u8; width as usize * height as usize * 4];
+                            yuv.write_rgba8(&mut rgba);
+                            sequence += 1;
+                            let bytes = payload.len();
+                            *latest.lock().unwrap_or_else(|poison| poison.into_inner()) =
+                                Some(RemoteFrame {
+                                    width,
+                                    height,
+                                    rgba,
+                                    sequence,
+                                    bytes,
+                                });
+                            let _ = events.send(HostEvent::Frame {
+                                sequence,
                                 width,
                                 height,
-                                rgba,
-                                sequence,
                                 bytes,
                             });
-                        let _ = events.send(HostEvent::Frame {
-                            sequence,
-                            width,
-                            height,
-                            bytes,
-                        });
-                        tracing::debug!(
-                            frame = header.frame_id,
-                            width,
-                            height,
-                            bytes,
-                            "remote H.264 frame decoded"
-                        );
+                            tracing::debug!(
+                                frame = header.frame_id,
+                                width,
+                                height,
+                                bytes,
+                                "remote H.264 frame decoded"
+                            );
+                        }
+                        Ok(None) => {
+                            tracing::trace!(
+                                frame = header.frame_id,
+                                "H.264 decoder needs more data"
+                            );
+                        }
+                        Err(error) => {
+                            let _ = events.send(HostEvent::Error(format!("decode H.264: {error}")));
+                            keyframe_request.store(true, Ordering::Release);
+                        }
                     }
-                    Ok(None) => {
-                        tracing::trace!(frame = header.frame_id, "H.264 decoder needs more data");
-                    }
-                    Err(error) => {
-                        let _ = events.send(HostEvent::Error(format!("decode H.264: {error}")));
-                        keyframe_request.store(true, Ordering::Release);
-                    }
-                },
+                }
                 Some(Ok(MediaPacket::Audio(header, payload))) => {
+                    let actual_us = media_clock.elapsed().as_micros() as i64;
+                    let mapped_us =
+                        header.timestamp_us as i64 - clock_offset.load(Ordering::Acquire);
+                    audio_latency.store(actual_us - mapped_us, Ordering::Release);
                     audio_jitter.push(header.seq, payload);
                     while let Some((seq, packet)) = audio_jitter.pop() {
                         let Some(codec) = audio_decoder.as_mut() else {
@@ -1237,6 +1295,11 @@ async fn run_agent_session(
     }
 }
 
+fn clock_offset_us(t0: u64, t1: u64, t2: u64, t3: u64) -> i64 {
+    let offset = ((i128::from(t1) - i128::from(t0)) + (i128::from(t2) - i128::from(t3))) / 2;
+    offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 fn reconnect_delay(attempt: usize) -> Duration {
     match attempt {
         0 => Duration::from_secs(1),
@@ -1532,6 +1595,14 @@ mod tests {
         };
         assert!(!tls_pinned);
         assert!(fingerprint.is_some());
+    }
+
+    #[test]
+    fn clock_offset_maps_agent_timestamps_to_host() {
+        let offset = clock_offset_us(1_000, 5_000, 5_000, 2_000);
+        assert_eq!(offset, 3_500);
+        assert_eq!(5_000 - offset, 1_500);
+        assert_eq!(clock_offset_us(1_000, 1_000, 1_000, 1_000), 0);
     }
 
     #[test]
