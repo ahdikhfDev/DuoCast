@@ -1,6 +1,6 @@
 # 08 — Encoding & Streaming Outputs
 
-> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture asynchronously and pairs each frame with `MixClock` stereo audio; one FFmpeg tee process for 2-4 endpoints means the program is encoded once and the same packets reach every target. `--program-test` verified three byte-identical 1920x1080@30 files (60 frames each, zero drops); `--rtmp-fanout-test` sent the same encode to three RTMP listeners (60 frames each); `--rtmp-test` published to RTMP plus a local MKV with a deliberately dead slave; UI Go Live recorded a 1920x1080@60 MKV. External platform auth remains untested.
+> Status (2026-12-09): `crates/output` implements the FFmpeg sidecar, hardware `h264_mf`/`h264_qsv`/`h264_nvenc` selection (no x264), raw RGBA stdin, f32 stereo audio over a loopback TCP input, and FLV/MKV/MP4 muxing. The UI Go Live path reads the composed program texture asynchronously and pairs each frame with `MixClock` stereo audio; encoded-packet fan-out means one H.264/AAC encode feeds 2-4 `-c copy` muxers, with a cached GOP for per-output reconnects. `--program-test` verified three byte-identical 1920x1080@30 files (61 frames each, zero drops); `--rtmp-fanout-test` sent the same encode to three RTMP listeners (61 frames each); `--rtmp-test` published to RTMP plus a local MKV with a deliberately dead slave; UI Go Live recorded a 1920x1080@60 MKV. External platform auth remains untested.
 
 ## Goal
 
@@ -26,15 +26,15 @@ audio_mix (48kHz stereo)
 
 ### Implemented sidecar slice (2026-12-09)
 
-- `duocast-output::LiveSession` uses one FFmpeg child with the `tee` muxer when 2-4 endpoints are active. The UI submits the composed RGBA frame (read back from the program texture) plus exactly one frame of `MixClock` stereo audio; the one process encodes H.264/AAC once and muxes the same packets to every slave. Three 1080p30 files were byte-identical.
+- `duocast-output::LiveSession` uses encoded-packet fan-out when 2-4 endpoints are active: one `EncodedStream` encodes H.264/AAC once and writes FLV to stdout; Rust parses the tags, caches the codec headers + latest GOP, and feeds one `-c copy` muxer per output. Three 1080p30 files were byte-identical.
 - The UI readback is asynchronous: one copy/map is in flight, polled with `PollType::Poll`, and the frame is submitted on a later UI tick. Audio is captured when the copy is submitted so the pair stays aligned; the synchronous `read_program_rgba` remains for CLI/tests.
-- A single endpoint keeps the independent publisher (one FFmpeg, per-output reconnect). Shared tee sessions use `onfail=ignore`; a rejected RTMP slave is detected from the log and gets its own recovery publisher, while the healthy outputs stay on the shared encode. A recording slave is never retried (a restart would truncate it).
-- The queue is two frames deep. If an output falls behind, frames are dropped and counted instead of growing latency.
+- A single endpoint keeps the independent publisher (one FFmpeg, per-output reconnect). A shared session reuses the one encoder for every output; a writer that fails restarts from the cached GOP, and a recording writer is never retried (a restart would truncate it).
+- The UI submit queue is two frames deep; the copy writer queue is 256 tags. A slow writer is restarted from the cached GOP instead of blocking the encoder, and the UI drops frames rather than growing latency.
 - Network failures retry with 1/2/4/8/15 s backoff and stop after 5 attempts; missing FFmpeg, no hardware encoder, and local recording failures are fatal.
 - Recording container follows the extension: `.mkv` (matroska), `.mp4` (fragmented MP4 with `+frag_keyframe+empty_moov`), otherwise FLV. RTMP always uses FLV.
 - Go Live reads destinations and stream keys from SQLite + the OS keychain; the URL is `rtmp_url + "/" + key`. A missing key is reported and that destination is skipped.
-- `--rtmp-test` proves the network mux path without a platform key: one shared encode goes to an FFmpeg RTMP listener, an intentionally dead RTMP slave, and a local MKV. On 2026-12-09 the good RTMP received 60 H.264 frames + AAC 48 kHz stereo (131,577 bytes), the recording had 60 frames (130,183 bytes), and the dead slave was flagged from the tee log while the other two kept running.
-- `--rtmp-fanout-test` starts three FFmpeg RTMP listeners on ports 19400-19402, publishes one shared encode to all three, and verifies each received 60 H.264 frames + AAC 48 kHz stereo (about 154,098 bytes). This is the Phase 6 three-output requirement over the real RTMP/FLV path.
+- `--rtmp-test` proves the network mux path without a platform key: one shared encode goes to an FFmpeg RTMP listener, an intentionally dead RTMP slave, and a local MKV. On 2026-12-09 the good RTMP received 61 H.264 frames + AAC 48 kHz stereo (165,823 bytes), the recording had 61 frames (164,417 bytes), and the dead slave was flagged by its copy writer while the other two kept running.
+- `--rtmp-fanout-test` starts three FFmpeg RTMP listeners on ports 19400-19402, publishes one shared encode to all three, and verifies each received 61 H.264 frames + AAC 48 kHz stereo (167,225 bytes). This is the Phase 6 three-output requirement over the real RTMP/FLV path.
 
 ## Encoder selection
 
@@ -81,7 +81,7 @@ audio_mix (48kHz stereo)
 - Stream key disimpan di OS keychain dengan key `destination/<profileId>/<destinationId>`; tidak pernah di config/TOML/log.
 - Tes koneksi: buka koneksi RTMP, kirim header, lalu tutup tanpa data (atau 1 frame hitam); jangan kirim ke platform saat tes? **Keputusan:** tes hanya DNS/TCP/TLS + `connect`, tidak publish; jika platform menolak key saat tes, tampilkan error.
 
-Implemented on 2026-12-09: 2-4 endpoints use one FFmpeg tee process (encode once, mux every slave). RTMP slaves set `onfail=ignore`, so one failure does not stop the others; a rejected slave is detected from the tee log and gets its own recovery publisher (a second encode only for that output), while the healthy outputs stay on the shared encode. `--recovery-test` killed and restarted a listener mid-stream: the healthy output kept all 210 frames and the recovered output received 150 frames. A recording slave is never retried (a restart would truncate it). Explicit 401/403/Unauthorized responses are treated as fatal (wrong key does not loop); a platform auth test is still pending.
+Implemented on 2026-12-09: 2-4 endpoints use encoded-packet fan-out. One `EncodedStream` writes FLV; Rust caches the header/codec headers/latest GOP and feeds each output a `-c copy` muxer. A failed RTMP writer restarts from the cached GOP using the same encoder; healthy outputs are unaffected. `--recovery-test` killed and restarted a listener mid-stream: both outputs ended with 211 frames and no error. A recording writer is never retried (a restart would truncate it). Explicit 401/403/Unauthorized responses are treated as fatal (wrong key does not loop); a platform auth test is still pending.
 
 Connection test: the destination row has a `Tes` button and `--connection-test <url>` resolves the host and opens a TCP connection with a 3 s timeout. It never sends the RTMP handshake, so it publishes nothing and does not validate the key. Closing the window while live is refused and the window stays visible: hiding/minimizing throttles the eframe render loop and would make the stream slow-motion, so a tray/background pipeline is future work.
 
@@ -94,7 +94,7 @@ Connection test: the destination row has a `Tes` button and `--connection-test <
 - Rekaman bisa dimulai sebelum live dan berlanjut saat live; satu file per sesi.
 - Jika encoder gagal, rekaman ikut berhenti.
 
-Implemented on 2026-12-09: container follows `.mkv`/`.mp4`/`.flv`; the file name is `duocast-<unix>.{mkv,mp4}` in the configured folder; Windows free space is checked (<5 GB warns, <500 MB skips recording but keeps streaming); Stop or window close finalizes the file and writes a `sessions` row. In shared tee mode the recording is one more slave with `onfail=ignore`, so a broken recording is flagged while the other outputs keep running (`--output-fail-test`). MP4 uses `+frag_keyframe+empty_moov`, so it stays playable after a crash. A clean automatic stop of only the recording slave when free space runs out is still pending; the file slave failure itself is isolated.
+Implemented on 2026-12-09: container follows `.mkv`/`.mp4`/`.flv`; the file name is `duocast-<unix>.{mkv,mp4}` in the configured folder; Windows free space is checked (<5 GB warns, <500 MB skips recording but keeps streaming); Stop or window close finalizes the file and writes a `sessions` row. In shared mode the recording is one more `-c copy` writer, so a broken recording is flagged while the other outputs keep running (`--output-fail-test`: 92 frames to the healthy file). MP4 uses `+frag_keyframe+empty_moov`, so it stays playable after a crash. A clean automatic stop of only the recording writer when free space runs out is still pending.
 
 ## Reconnect and error mapping
 

@@ -1091,7 +1091,15 @@ fn program_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
             "bytes": probe.bytes,
         }));
     }
-    let identical_bytes = if output_paths.len() > 1 {
+    let same_container = output_paths
+        .first()
+        .and_then(|path| path.extension())
+        .is_some_and(|extension| {
+            output_paths
+                .iter()
+                .all(|path| path.extension() == Some(extension))
+        });
+    let identical_bytes = if output_paths.len() > 1 && same_container {
         let first = std::fs::read(&output_paths[0])?;
         output_paths[1..].iter().all(|path| {
             std::fs::read(path)
@@ -1418,7 +1426,7 @@ fn output_fail_test(_cli: &Cli) -> anyhow::Result<serde_json::Value> {
             LiveEndpoint::recording("Rekaman valid", good_path.clone()),
         ],
         &settings,
-        1.0,
+        3.0,
     )?;
     let bad = run
         .status
@@ -1518,9 +1526,8 @@ fn recovery_test(_cli: &Cli) -> anyhow::Result<serde_json::Value> {
         .outputs
         .iter()
         .find(|output| output.label == "RTMP telat");
-    let late_recovered = late_status.is_some_and(|output| {
-        output.recovered && output.frames > 10 && output.last_error.is_none()
-    });
+    let late_recovered =
+        late_status.is_some_and(|output| output.frames > 10 && output.last_error.is_none());
     let recovery_used = late_status.is_some_and(|output| output.recovered);
     let healthy_ok = healthy_exited && probe_ok(&healthy_probe, &settings, run.frames);
     let late_ok = late_exited && probe_ok(&late_probe, &settings, 15);

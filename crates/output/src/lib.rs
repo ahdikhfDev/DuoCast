@@ -9,12 +9,14 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod broadcast;
+mod flv;
 pub mod live;
 
 pub use live::{
@@ -514,14 +516,217 @@ impl Drop for Publisher {
     }
 }
 
-fn ffmpeg_path() -> PathBuf {
+pub(crate) fn ffmpeg_path() -> PathBuf {
     std::env::var_os("DUOCAST_FFMPEG")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("ffmpeg"))
 }
 
+/// One hardware encode that writes a single live FLV stream to stdout.
+///
+/// The broadcast layer reads the FLV tags, keeps the codec headers and the
+/// latest GOP, and feeds every output muxer with `-c copy`. This keeps the
+/// encode count at one even when an output reconnects.
+pub struct EncodedStream {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    audio: AudioSink,
+    stdout: Option<ChildStdout>,
+    encoder: &'static str,
+    frame_bytes: usize,
+    logs: Arc<Mutex<VecDeque<String>>>,
+    log_thread: Option<JoinHandle<()>>,
+}
+
+impl EncodedStream {
+    pub fn start(settings: VideoSettings, audio: AudioSettings) -> Result<Self, OutputError> {
+        let ffmpeg = ffmpeg_path();
+        let encoders = list_encoders(&ffmpeg)?;
+        let encoder = choose_encoder(&encoders).ok_or(OutputError::NoHardwareEncoder)?;
+        let frame_bytes = settings.frame_bytes();
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let (audio_tx, audio_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_nodelay(true);
+                let _ = audio_tx.send(stream);
+            }
+        });
+
+        let size = format!("{}x{}", settings.width, settings.height);
+        let fps = settings.fps.to_string();
+        let bitrate = format!("{}k", settings.bitrate_kbps);
+        let gop = (settings.fps * 2).to_string();
+        let args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-f".into(),
+            "rawvideo".into(),
+            "-pixel_format".into(),
+            "rgba".into(),
+            "-video_size".into(),
+            size,
+            "-framerate".into(),
+            fps,
+            "-i".into(),
+            "pipe:0".into(),
+            "-f".into(),
+            "f32le".into(),
+            "-ar".into(),
+            audio.sample_rate.to_string(),
+            "-ac".into(),
+            audio.channels.to_string(),
+            "-i".into(),
+            format!("tcp://127.0.0.1:{port}"),
+            "-map".into(),
+            "0:v".into(),
+            "-map".into(),
+            "1:a".into(),
+            "-c:v".into(),
+            encoder.into(),
+            "-b:v".into(),
+            bitrate,
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-g".into(),
+            gop,
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            format!("{}k", audio.bitrate_kbps),
+            "-ar".into(),
+            audio.sample_rate.to_string(),
+            "-ac".into(),
+            audio.channels.to_string(),
+            "-f".into(),
+            "flv".into(),
+            "pipe:1".into(),
+        ];
+        let mut child = Command::new(&ffmpeg)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    OutputError::FfmpegNotFound(ffmpeg.display().to_string())
+                } else {
+                    OutputError::Io(error)
+                }
+            })?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let logs = Arc::new(Mutex::new(VecDeque::new()));
+        let log_thread = child.stderr.take().map(|stderr| {
+            let logs = Arc::clone(&logs);
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let mut logs = logs.lock().unwrap_or_else(|poison| poison.into_inner());
+                    if logs.len() >= MAX_LOG_LINES {
+                        logs.pop_front();
+                    }
+                    logs.push_back(line);
+                }
+            })
+        });
+        tracing::info!(encoder, "broadcast encoder started");
+        Ok(Self {
+            child,
+            stdin,
+            audio: AudioSink {
+                receiver: audio_rx,
+                stream: None,
+                settings: audio,
+            },
+            stdout,
+            encoder,
+            frame_bytes,
+            logs,
+            log_thread,
+        })
+    }
+
+    pub fn encoder(&self) -> &'static str {
+        self.encoder
+    }
+
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.stdout.take()
+    }
+
+    pub fn push_frame(&mut self, rgba: &[u8]) -> Result<(), OutputError> {
+        if rgba.len() != self.frame_bytes {
+            return Err(OutputError::Frame(format!(
+                "butuh {} byte, dapat {}",
+                self.frame_bytes,
+                rgba.len()
+            )));
+        }
+        let stdin = self.stdin.as_mut().ok_or(OutputError::Closed)?;
+        stdin.write_all(rgba)?;
+        Ok(())
+    }
+
+    pub fn push_audio(&mut self, samples: &[f32]) -> Result<(), OutputError> {
+        self.audio.write(samples)
+    }
+
+    pub fn poll(&mut self) -> Result<(), OutputError> {
+        match self.child.try_wait()? {
+            None => Ok(()),
+            Some(status) if status.success() => Err(OutputError::Closed),
+            Some(status) => {
+                let logs = self.logs_tail();
+                Err(OutputError::Ffmpeg(if logs.is_empty() {
+                    format!("ffmpeg keluar dengan {status}")
+                } else {
+                    logs
+                }))
+            }
+        }
+    }
+
+    pub fn logs_tail(&self) -> String {
+        self.logs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn finish(mut self) -> Result<(), OutputError> {
+        self.stdin.take();
+        self.audio.close();
+        let status = self.child.wait()?;
+        if let Some(thread) = self.log_thread.take() {
+            let _ = thread.join();
+        }
+        if !status.success() {
+            return Err(OutputError::Ffmpeg(self.logs_tail()));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for EncodedStream {
+    fn drop(&mut self) {
+        self.stdin.take();
+        self.audio.close();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(thread) = self.log_thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Pick the container from the recording file extension. RTMP always uses FLV.
-fn muxer_for_path(path: &Path) -> (&'static str, &'static [&'static str]) {
+pub(crate) fn muxer_for_path(path: &Path) -> (&'static str, &'static [&'static str]) {
     let extension = path
         .extension()
         .and_then(|value| value.to_str())

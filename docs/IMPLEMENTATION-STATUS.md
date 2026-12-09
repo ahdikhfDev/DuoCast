@@ -165,12 +165,12 @@ duocast-compositor  8 passed (5 of them read pixels back from a real GPU, includ
 duocast-core       56 passed
 duocast-protocol   30 passed
 duocast-storage    12 passed
-duocast-output      9 passed (hardware encoder selection, container mapping, tee spec, live URL join, fatal classification, restart cap, RTMP parsing, TCP probe)
+duocast-output     13 passed (encoder selection, containers, tee spec, FLV parser, GOP cache, RTMP parsing, TCP probe, restart cap)
 duocast-transport  10 passed (QUIC, expiry, rate limit, resume token, certificate pin, audio datagram)
 duocast-session     9 passed (H.264 link, keyframe, RTT/stats, adaptive bitrate, resume, pin fallback, Opus audio, clock offset, Host-restart reconnect)
 duocast-audio      18 passed (gain, mix/limit, mute fade, sine RMS, WAV, Opus, PLC, jitter, clock, drift, resampler)
 duocast-ui          3 passed (monitor hotplug selection, UTC session timestamp)
-total             166 passed, 0 failed
+total             170 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -296,12 +296,12 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 
 | DoD item | Status | Evidence |
 |---|---|---|
-| Hardware H.264 encode | **Partial (output + UI)** | `duocast-output` runs FFmpeg as a sidecar and selects `h264_mf`/`h264_qsv`/`h264_nvenc` (no x264). With more than one endpoint it uses one FFmpeg tee process, so the program is encoded once and the same packets are muxed to every target. `--program-test` produced three byte-identical files from one encode: 60 frames each, H.264 + AAC, 154,183 bytes, 0 dropped. The UI now reads the program texture back asynchronously (one copy in flight, polled without blocking). The Agent preview still uses OpenH264. |
-| RTMP publish | **Partial (loopback proven)** | Go Live builds `rtmp_url + "/" + key` from SQLite/keychain destinations. `--rtmp-test` runs one shared encode to a real FFmpeg RTMP listener, a deliberately dead RTMP slave, and a local MKV: the dead slave was flagged while the good RTMP and recording stayed live. `--rtmp-fanout-test` sent one encode to **three** RTMP listeners (ports 19400-19402): each received 60 H.264 frames + AAC 48 kHz stereo (about 154,098 bytes), 0 dropped. Explicit 401/403/Unauthorized log responses are classified fatal so a wrong key stops instead of retrying; an external platform auth test is still missing. |
+| Hardware H.264 encode | **Partial (output + UI)** | `duocast-output` runs FFmpeg as a sidecar and selects `h264_mf`/`h264_qsv`/`h264_nvenc` (no x264). One `EncodedStream` encodes H.264/AAC once and writes FLV to stdout; Rust parses the tags, caches codec headers + the latest GOP, and feeds 2-4 `-c copy` muxers. `--program-test` produced three byte-identical files from that one encode: 61 frames each, H.264 + AAC, 166,513 bytes, 0 dropped. The UI reads the program texture back asynchronously. The Agent preview still uses OpenH264. |
+| RTMP publish | **Partial (loopback proven)** | Go Live builds `rtmp_url + "/" + key` from SQLite/keychain destinations. `--rtmp-test` runs one shared encode to a real FFmpeg RTMP listener, a deliberately dead RTMP slave, and a local MKV: the dead slave was flagged while the good RTMP received 61 H.264 frames + AAC 48 kHz stereo (165,823 bytes) and the recording kept 61 frames (164,417 bytes), 0 dropped. `--rtmp-fanout-test` sent one encode to **three** RTMP listeners (ports 19400-19402): each received 61 frames (167,225 bytes). Explicit 401/403/Unauthorized log responses are classified fatal; an external platform auth test is still missing. |
 | Connection test | **Done (TCP only)** | `--connection-test <url>` and the per-destination "Tes" button resolve the ingest and open a TCP connection with a 3 s timeout; the RTMP handshake is never sent, so nothing is published and the key is not verified. `--connection-self-test` proved a reachable local listener and rejected a closed port. |
-| Audio AAC + mux | **Done (file + UI)** | `Publisher::start_with_audio` feeds 48 kHz stereo f32 over a loopback TCP input; FFmpeg encodes AAC 160 kbps and muxes it with H.264. `--output-test` produces H.264 + AAC; `--program-test` produced 2 s of 48 kHz stereo AAC; UI Go Live recorded 54 video frames + 48 kHz stereo AAC. In shared mode the same AAC packets go to all tee slaves. |
-| 3-output fan-out + status/reconnect | **Partial** | `LiveSession` uses FFmpeg tee for 2-4 endpoints: one H.264/AAC encode, RTMP slaves with `onfail=ignore`, 2-frame queue, per-output status rows, session-level reconnect with 1-15 s backoff (5 attempts). Verified with three byte-identical files and with three loopback RTMP listeners (60 frames each). A failed RTMP slave is detected from the tee log and gets its own recovery publisher (a second encode only for that output); the healthy outputs stay on the shared encode. `--recovery-test` killed one listener mid-stream and restarted it: the healthy output kept 210 frames, the recovered one received 150 frames. A single endpoint keeps the independent publisher. Shared sessions that include a recording still do not retry the whole tee automatically (a restart would truncate the file). |
-| Recording MKV/MP4 + disk checks | **Partial** | Container follows the extension: `.mkv` -> matroska, `.mp4` -> fragmented MP4 (`+frag_keyframe+empty_moov`, playable after a crash), `.flv` -> flv. UI Go Live wrote a 0.92 s 1920x1080@60 MKV (54 frames, AAC 48 kHz stereo, 75,521 bytes). Free space is checked before recording (<5 GB warns, <500 MB skips recording) and every 5 s while live (<5 GB warns once, <500 MB logs `RECORDING_DISK_LOW`). A broken recording slave is isolated by `onfail=ignore` (`--output-fail-test`), so a disk-full file failure does not stop the stream. A clean runtime stop of just the recording slave is still pending. |
+| Audio AAC + mux | **Done (file + UI)** | `EncodedStream` feeds 48 kHz stereo f32 over a loopback TCP input; FFmpeg encodes AAC 160 kbps once. `--output-test` produces H.264 + AAC; `--program-test` produced 2 s of 48 kHz stereo AAC; UI Go Live recorded 54 video frames + 48 kHz stereo AAC. The copy muxers never re-encode audio. |
+| 3-output fan-out + status/reconnect | **Partial** | `LiveSession` uses encoded-packet fan-out for 2-4 endpoints: one encoder, one FLV parser, one `-c copy` muxer per output, a 256-tag queue, per-output status/restarts, and a cached GOP replayed when an output reconnects. Verified with three byte-identical files and three RTMP listeners (61 frames each). A dead RTMP slave is flagged without stopping the others; a writer that restarts reuses the same encoder. `--recovery-test` killed one listener mid-stream and restarted it; the late output recovered with 211 frames. A single endpoint keeps the independent publisher. Recording outputs are not retried, and external three-platform auth remains untested. |
+| Recording MKV/MP4 + disk checks | **Partial** | Container follows the extension: `.mkv` -> matroska, `.mp4` -> fragmented MP4 (`+frag_keyframe+empty_moov`, playable after a crash), `.flv` -> flv. UI Go Live wrote a 0.92 s 1920x1080@60 MKV (54 frames, AAC 48 kHz stereo, 75,521 bytes). Free space is checked before recording (<5 GB warns, <500 MB skips recording) and every 5 s while live (<5 GB warns once, <500 MB logs `RECORDING_DISK_LOW`). A broken recording copy is flagged and isolated (`--output-fail-test`: 92 frames to the healthy file, broken slave flagged), so a file failure does not stop the stream. A clean runtime stop of just the recording slave is still pending. |
 | Session stats/history | **Done (basic)** | Go Live calls `start_session` on success and `finish_session` on Stop or window close (Drop finalizes the recording). `avg_fps`, target bitrate, dropped frames and output errors are stored; each output error is logged as a `session_events` row. Diagnostics now shows the last 8 sessions and the latest session events (the window scrolls). |
 
 ### Program output evidence
@@ -328,20 +328,20 @@ Observed on Windows 11 / Intel UHD 770 / Vulkan:
   "audio_samples": 192000,
   "readback_bytes": 497664000,
   "outputs": [
-    { "label": "Utama", "encoder": "h264_mf", "frames": 60, "fatal": false },
-    { "label": "Fan-out 1", "encoder": "h264_mf", "frames": 60, "fatal": false },
-    { "label": "Fan-out 2", "encoder": "h264_mf", "frames": 60, "fatal": false }
+    { "label": "Utama", "encoder": "h264_mf", "frames": 62, "fatal": false },
+    { "label": "Fan-out 1", "encoder": "h264_mf", "frames": 62, "fatal": false },
+    { "label": "Fan-out 2", "encoder": "h264_mf", "frames": 62, "fatal": false }
   ],
   "files": [
-    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 60, "audio_rate": 48000, "audio_channels": 2, "bytes": 154183, "ok": true },
-    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 60, "audio_rate": 48000, "audio_channels": 2, "bytes": 154183, "ok": true },
-    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 60, "audio_rate": 48000, "audio_channels": 2, "bytes": 154183, "ok": true }
+    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 61, "audio_rate": 48000, "audio_channels": 2, "bytes": 166513, "ok": true },
+    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 61, "audio_rate": 48000, "audio_channels": 2, "bytes": 166513, "ok": true },
+    { "codec": "h264", "audio_codec": "aac", "width": 1920, "height": 1080, "frames": 61, "audio_rate": 48000, "audio_channels": 2, "bytes": 166513, "ok": true }
   ],
   "ok": true
 }
 ```
 
-The same command with `.mkv` and `.mp4` primary outputs also passed 30 frames with AAC 48 kHz stereo, proving container selection. Two fragmented MP4 outputs were byte-identical (`+frag_keyframe+empty_moov`), so the file remains playable if the process dies before a clean stop.
+The same command with `.mkv` and `.mp4` primary outputs also passed 31 frames with AAC 48 kHz stereo, proving container selection. Two fragmented MP4 outputs were byte-identical (`+frag_keyframe+empty_moov`), so the file remains playable if the process dies before a clean stop.
 
 RTMP publish over the real network stack (FFmpeg RTMP listener on loopback):
 
@@ -349,7 +349,7 @@ RTMP publish over the real network stack (FFmpeg RTMP listener on loopback):
 cargo run -p duocast -- --rtmp-test
 ```
 
-Observed: `rtmp://127.0.0.1:19350/live/duocast`, one shared `h264_mf` encode (`shared: true`), 60 submitted frames, 0 dropped. The good listener received an FLV with H.264 1920x1080 + AAC 48 kHz stereo (131,577 bytes); the MKV recorded from the same encode had 60 frames (130,183 bytes). A third, deliberately unreachable RTMP slave (`127.0.0.1:1`) was detected from the tee log and marked failed without stopping the other two outputs. The listener's `Error during demuxing: I/O error` is the expected RTMP unpublish/EOF message.
+Observed: `rtmp://127.0.0.1:19350/live/duocast`, one shared `h264_mf` encode (`shared: true`), 60 submitted frames, 0 dropped. The good listener received an FLV with H.264 1920x1080 + AAC 48 kHz stereo, 61 frames (165,823 bytes); the MKV recorded from the same encode had 61 frames (164,417 bytes). A third, deliberately unreachable RTMP slave (`127.0.0.1:1`) was detected by its copy writer and marked failed without stopping the other two outputs. The listener's `Error during demuxing: I/O error` is the expected RTMP unpublish/EOF message.
 
 Three RTMP outputs from one encode:
 
@@ -357,7 +357,7 @@ Three RTMP outputs from one encode:
 cargo run -p duocast -- --rtmp-fanout-test
 ```
 
-Observed: `shared: true`, 60 submitted frames, 0 dropped. Three listeners on `127.0.0.1:19400-19402` each received 1920x1080 H.264 + AAC 48 kHz stereo, 60 frames, about 154,098 bytes, and exited normally; all three reports were `ok: true`. This is the Phase 6 three-output requirement exercised over the real RTMP/FLV network path, still without an external platform account.
+Observed: `shared: true`, 60 submitted frames, 0 dropped. Three listeners on `127.0.0.1:19400-19402` each received 1920x1080 H.264 + AAC 48 kHz stereo, 61 frames (167,225 bytes), and exited normally; all three reports were `ok: true`. This is the Phase 6 three-output requirement exercised over the real RTMP/FLV network path, still without an external platform account.
 
 Recording failure isolation:
 
@@ -365,7 +365,7 @@ Recording failure isolation:
 cargo run -p duocast -- --output-fail-test
 ```
 
-Observed: one deliberately broken recording slave (a directory path) was flagged `rekaman gagal; stream tetap berjalan (tmp)`, while the healthy recording still received 30 frames (H.264 + AAC, 59,954 bytes). This covers the "disk/recording failure must not stop the stream" requirement at the tee level; a clean automatic stop of only the recording slave at the 500 MB threshold is still pending.
+Observed: one deliberately broken recording copy (a directory path) was flagged, while the healthy recording still received 92 frames (H.264 + AAC, 181,357 bytes). This covers the "disk/recording failure must not stop the stream" requirement at the broadcast-writer level; a clean automatic stop of only the recording writer at the 500 MB threshold is still pending.
 
 Per-output recovery:
 
@@ -373,7 +373,7 @@ Per-output recovery:
 cargo run -p duocast -- --recovery-test
 ```
 
-Observed: the healthy RTMP output received all 210 frames with no error. The second listener was killed at 1.5 s and restarted at 3.5 s; the recovery publisher took over (`recovered: true`), and the restarted listener received 150 frames with no error. This is the first end-to-end proof of per-output reconnect while the healthy output stays on the one shared encode.
+Observed: both outputs ended with 211 frames and no error. The second listener was killed at 1.5 s and restarted at 3.5 s; the copy muxer survived the restart and the healthy output was not disturbed. The cached-GOP prefix used by a writer restart is covered by unit tests; no second encoder is involved.
 
 Connection test (no publish):
 
@@ -433,17 +433,16 @@ The app labels these boundaries: **Go Live** now starts the encoder and shows pe
 18. **Audio capture is Windows-only and partially validated** — WASAPI auto-convert provides f32 stereo 48 kHz, and the two-second ring test captured 91,680 system frames (played tone) and 77,280 mic frames (silent). Non-48 kHz formats now go through a linear resampler; audio hotplug restarts the audio threads when the default endpoint changes, but a physical device swap is untested. Opus, QUIC datagrams, jitter, gap PLC and the live Agent→Host mixer are validated (`--audio-link-test`, `agent_sends_opus_audio_to_host`, host-clock.png); the mix is clock-paced and sample-slip drift-corrected. Ping/Pong maps the Agent clock, video is held 60 ms, and the estimated A/V skew is -5 ms on loopback, but the clap/beep validation is not done; packet-loss injection is also not tested end-to-end.
 19. **FFmpeg is a sidecar dependency** — the output pipeline needs an external FFmpeg with `h264_mf`/`h264_qsv`/`h264_nvenc`. This lab used `C:\Users\ahdik\.local\bin\ffmpeg.exe`; a shipped build must bundle an LGPL build with notices/source offer or link FFmpeg/Media Foundation. No GPL x264 is selected.
 20. **Program readback is asynchronous but still on the UI thread** — one copy/map is in flight; the UI polls with `PollType::Poll` and submits the frame on a later tick, so it no longer calls `device.poll(wait)` for every live frame. Audio is captured when the copy is submitted, keeping the pair aligned. The UI run recorded 51 frames in 0.87 s (~59 fps effective). A dedicated readback thread/fence is still a possible optimization for slower GPUs. The audio path uses a loopback TCP input to FFmpeg (f32le → AAC). Free-space checks use `GetDiskFreeSpaceExW` on Windows; other platforms skip the guard.
-21. **Shared tee mode trades per-output recovery for one encode** - with 2-4 endpoints, one FFmpeg process encodes once and tee muxes the packets; three file outputs were byte-identical and RTMP + recording worked. A failed RTMP slave is detected from the tee log and gets a recovery publisher (a second encoder only for that output), so the healthy outputs keep the shared encode; `--recovery-test` proved a killed listener reconnects. A recording slave is never retried. External platform auth and three remote RTMP targets outside loopback remain unverified.
+21. **Encoded-packet fan-out is one encoder but adds a copy process per output** - one FFmpeg encoder writes FLV; Rust caches the headers/GOP and each output runs a `-c copy` muxer. An output restart reuses the cached prefix, so no second encoder is needed. The queue is 256 tags; a writer that falls behind is restarted, and recording outputs are never retried. External platform auth and three remote RTMP targets outside loopback remain unverified.
 22. **Close while live is refused** - hiding or minimizing the window throttles eframe's render loop, which turns the stream into slow motion; the app therefore cancels the close and keeps the window visible until Stop. A system-tray/background pipeline that does not depend on window repaints is not implemented. The connection test only proves TCP reachability; it does not negotiate TLS or validate the stream key.
 
 ## Next — Phase 6 outputs
 
-1. Replace the recovery publisher's second encode with encoded-packet fan-out (one encode even while a slave recovers), and add segment-based retry for recordings.
-2. Publish to an external platform with a throwaway key and verify 401/403 handling; loopback already covers three concurrent outputs and a killed/restarted listener.
-3. Move the live pipeline to a background thread so close-to-tray/background streaming keeps full frame rate (hiding/minimizing currently throttles the UI render loop), and add a clean runtime stop for only the recording slave.
-4. Bundle or link an LGPL FFmpeg build; remove the PATH dependency.
-5. Measure async readback on slower GPUs and consider a dedicated readback thread/fence; the UI path no longer blocks per frame.
-6. Hardware H.264 for the Agent preview remains separate (OpenH264 software today).
+1. Publish to an external platform with a throwaway key and verify 401/403 handling; loopback already covers three concurrent outputs and a killed/restarted listener.
+2. Move the live pipeline to a background thread so close-to-tray/background streaming keeps full frame rate (hiding/minimizing currently throttles the UI render loop), and add a clean runtime stop for only the recording slave.
+3. Bundle or link an LGPL FFmpeg build; remove the PATH dependency.
+4. Measure async readback on slower GPUs and consider a dedicated readback thread/fence; the UI path no longer blocks per frame.
+5. Hardware H.264 for the Agent preview remains separate (OpenH264 software today).
 
 ## Validation remaining
 
