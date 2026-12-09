@@ -98,6 +98,18 @@ pub struct Cli {
     #[arg(long, value_name = "WAV")]
     pub audio_mix_save: Option<PathBuf>,
 
+    /// Phase 5 capture check: record mic + system PCM, mix, report levels.
+    #[arg(long)]
+    pub audio_capture_test: bool,
+
+    /// Seconds to record for --audio-capture-test.
+    #[arg(long, value_name = "SECS", default_value_t = 2.0)]
+    pub audio_capture_seconds: f32,
+
+    /// Save the mixed mic + system capture to a 16-bit WAV.
+    #[arg(long, value_name = "WAV")]
+    pub audio_capture_save: Option<PathBuf>,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,

@@ -20,7 +20,7 @@ use tracing_subscriber::prelude::*;
 use duocast_audio::{
     ChannelConfig, LIMIT, Mixer, SAMPLE_RATE as AUDIO_SAMPLE_RATE, encode_pcm16_wav, tone_stereo,
 };
-use duocast_capture::{CaptureEngine, CaptureStatus};
+use duocast_capture::{AudioKind, CaptureEngine, CaptureStatus};
 use duocast_compositor::{Compositor, SharedHostTexture};
 use duocast_core::config::Config;
 use duocast_core::ids::normalize_pair_code;
@@ -105,6 +105,19 @@ fn run() -> anyhow::Result<()> {
             .unwrap_or(false)
         {
             anyhow::bail!("tidak ada Host DuoCast ditemukan di LAN");
+        }
+        return Ok(());
+    }
+
+    if cli.audio_capture_test || cli.audio_capture_save.is_some() {
+        let report = audio_capture_test(&cli)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("audio capture test tidak menerima PCM 48 kHz");
         }
         return Ok(());
     }
@@ -518,6 +531,73 @@ fn capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
 /// that a self-capture screenshot produces.
 /// End-to-end QUIC check: Host + Agent in one process, pairing approval,
 /// encrypted control and one encrypted video frame.
+fn audio_capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    let seconds = cli.audio_capture_seconds.clamp(0.5, 10.0);
+    let mut engine = CaptureEngine::start(0, true, true)
+        .map_err(|error| anyhow::anyhow!("capture start: {error}"))?;
+    let mut mixer = Mixer::new();
+    mixer.set_configs(
+        ChannelConfig::new(-3.0, false),
+        ChannelConfig::new(-6.0, false),
+        ChannelConfig::new(0.0, true),
+    );
+    let mut mic_all = Vec::new();
+    let mut system_all = Vec::new();
+    let mut mixed = Vec::new();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs_f32(seconds) {
+        let mic = engine.take_audio_pcm(AudioKind::Mic);
+        let system = engine.take_audio_pcm(AudioKind::System);
+        let frames = mic.len().max(system.len()) / 2;
+        if frames > 0 {
+            let mut mic_block = vec![0.0f32; frames * 2];
+            let mut system_block = vec![0.0f32; frames * 2];
+            let laptop_block = vec![0.0f32; frames * 2];
+            mic_block[..mic.len()].copy_from_slice(&mic);
+            system_block[..system.len()].copy_from_slice(&system);
+            let mut out = vec![0.0f32; frames * 2];
+            mixer.mix(&mic_block, &system_block, &laptop_block, &mut out);
+            mixed.extend_from_slice(&out);
+            mic_all.extend_from_slice(&mic);
+            system_all.extend_from_slice(&system);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    engine.stop();
+
+    let mic_frames = mic_all.len() / 2;
+    let system_frames = system_all.len() / 2;
+    let mixed_peak = peak_level(&mixed);
+    let mixed_rms = rms(&mixed);
+    let wav_path = cli.audio_capture_save.as_ref().map(|path| {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        std::fs::write(path, encode_pcm16_wav(&mixed)).ok();
+        path.display().to_string()
+    });
+
+    Ok(serde_json::json!({
+        "ok": mic_frames > 0 || system_frames > 0,
+        "seconds": seconds,
+        "sample_rate": AUDIO_SAMPLE_RATE,
+        "mic_frames": mic_frames,
+        "system_frames": system_frames,
+        "mic_peak": peak_level(&mic_all),
+        "system_peak": peak_level(&system_all),
+        "mixed_peak": mixed_peak,
+        "mixed_rms": mixed_rms,
+        "wav": wav_path,
+    }))
+}
+
+fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
 fn audio_mix_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     let frames = AUDIO_SAMPLE_RATE as usize / 2;
     let mut mic = Vec::with_capacity(frames * 2);

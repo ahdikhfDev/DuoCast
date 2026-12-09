@@ -160,7 +160,7 @@ On this machine the GNU toolchain override is required because `rust-toolchain.t
 
 ```text
 duocast             3 passed
-duocast-capture     5 passed
+duocast-capture     8 passed (video, meters, PCM decode)
 duocast-compositor  7 passed (4 of them read pixels back from a real GPU)
 duocast-core       56 passed
 duocast-protocol   30 passed
@@ -169,7 +169,7 @@ duocast-transport  10 passed (QUIC, expiry, rate limit, resume token, certificat
 duocast-session     7 passed (H.264 link, keyframe, RTT/stats, adaptive bitrate, resume, pin fallback, Host-restart reconnect)
 duocast-audio       5 passed (gain, mix/limit, mute fade, sine RMS, WAV)
 duocast-ui          2 passed (monitor hotplug selection)
-total             137 passed, 0 failed
+total             140 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -277,8 +277,9 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | DoD item | Status | Evidence |
 |---|---|---|
 | Mixer core | **Done** | New `duocast-audio` crate: 3-channel interleaved stereo f32 at 48 kHz, dB gain, 20 ms gain/mute fade, -1 dBFS ceiling limiter, peak/RMS and a PCM16 WAV writer. The limiter is a hard clamp for now (lookahead is future work). |
+| PCM capture + ring buffer | **Done** | WASAPI asks Windows for f32 stereo 48 kHz with `AUTOCONVERTPCM`; each capture thread pushes into a 2-second ring. The mix test captured 91,680 system frames and 77,280 mic frames in 2 s, mixed peak 0.241, RMS 0.066, and wrote a 378,284-byte WAV. The mic was silent (peak 0) on this machine. Tests: 16-bit/float/mono decode, wrong-rate rejection. |
 | Deterministic mix check | **Done** | `cargo run -p duocast -- --audio-mix-test --audio-mix-save ./tmp/audio-mix.wav` mixes 440 Hz mic + 880 Hz PC at -6 dB: peak 0.643, RMS 0.203, 96,044-byte WAV. |
-| PCM capture from WASAPI | Not done | The capture threads still compute meters only; a PCM ring buffer and resampler are next. |
+| Resampler for non-48 kHz devices | Not done | The auto-convert path covers normal Windows devices; a non-convertible mix format currently falls back to meters only. |
 | Opus encode/decode + jitter buffer | Not done | Needs the Opus dependency and a datagram/audio frame envelope. |
 | Three-channel mix with the laptop over QUIC | Not done | Depends on the Opus transport. |
 | A/V sync <80 ms | Not done | Depends on audio timestamps and the clock mapping. |
@@ -321,7 +322,7 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 15. **Discovery depends on multicast** — mDNS needs UDP 5353 multicast; public Wi-Fi/VLANs may block it. Manual `IP + code` remains the fallback. The Host binds `0.0.0.0:47800` and Windows Firewall must allow both mDNS and the QUIC port.
 16. **Trusted resume is process-scoped** — a matching token skips the approval dialog and the expired code window, but only while the same Host process runs. A Host restart clears the token and the Agent falls back to the 6-digit code + approval. The token lives only in Agent memory, so an Agent restart also requires approval. Rate-limit blocks are per Host process and reset on restart.
 17. **Adaptive bitrate is heuristic** — it reacts to RTT, fps and the Agent's reported send bitrate, not measured packet loss or an explicit bandwidth probe, and it recreates the OpenH264 encoder on each change. Validate the policy on a real two-machine LAN before trusting the numbers.
-18. **Audio mixer is not wired to capture yet** — the new `duocast-audio` crate passes deterministic DSP tests and writes a WAV, but WASAPI still emits meters only. The limiter is a hard -1 dBFS clamp rather than a 5 ms lookahead limiter, and no resampler or Opus path exists yet.
+18. **Audio capture is Windows-only and partially validated** — WASAPI auto-convert provides f32 stereo 48 kHz, and the two-second ring test captured 91,680 system frames (played tone) and 77,280 mic frames (silent). Non-convertible/non-48 kHz formats still fall back to meters only; resampling, device hotplug and Opus are missing.
 
 ## Next phase — finish Phase 4
 
@@ -335,7 +336,7 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 
 ## Phase 5 next
 
-1. Add a PCM ring buffer to the WASAPI capture threads (mic mono, system stereo) with a 48 kHz resampler fallback.
+1. Add a resampler fallback for devices that cannot auto-convert to 48 kHz, and fill silent gaps from a mixer clock.
 2. Add Opus 48 kHz stereo, 20 ms frames, 128 kbps and a datagram/audio frame envelope.
 3. Feed the laptop Opus stream into the third mixer channel and add the jitter buffer.
 4. Map audio timestamps to the Host clock and measure A/V sync (target <80 ms p95).

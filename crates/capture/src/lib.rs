@@ -6,7 +6,8 @@
 //! Non-Windows platforms return a clear `CAPTURE_UNSUPPORTED` until macOS/Linux
 //! capture lands in Phase 8.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use duocast_core::error::ErrorCode;
@@ -14,6 +15,10 @@ use duocast_core::error::ErrorCode;
 pub const PREVIEW_MAX_WIDTH: u32 = 960;
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 pub const STALL_AFTER: Duration = Duration::from_secs(3);
+/// PCM pushed by the audio threads is always stereo f32 at this rate.
+pub const PCM_SAMPLE_RATE: u32 = 48_000;
+/// Two seconds of stereo audio per channel ring.
+const MAX_PCM_SAMPLES: usize = (PCM_SAMPLE_RATE as usize) * 2 * 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorInfo {
@@ -182,6 +187,8 @@ struct AudioShared {
     system: std::sync::atomic::AtomicU32,
     mic_active: std::sync::atomic::AtomicBool,
     system_active: std::sync::atomic::AtomicBool,
+    mic_pcm: Mutex<VecDeque<f32>>,
+    system_pcm: Mutex<VecDeque<f32>>,
 }
 
 impl AudioShared {
@@ -191,6 +198,8 @@ impl AudioShared {
             system: std::sync::atomic::AtomicU32::new(0),
             mic_active: std::sync::atomic::AtomicBool::new(false),
             system_active: std::sync::atomic::AtomicBool::new(false),
+            mic_pcm: Mutex::new(VecDeque::with_capacity(MAX_PCM_SAMPLES)),
+            system_pcm: Mutex::new(VecDeque::with_capacity(MAX_PCM_SAMPLES)),
         }
     }
 
@@ -224,6 +233,30 @@ impl AudioShared {
                 .system_active
                 .load(std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    fn push_pcm(&self, kind: AudioKind, samples: &[f32]) {
+        let ring = match kind {
+            AudioKind::Mic => &self.mic_pcm,
+            AudioKind::System => &self.system_pcm,
+        };
+        let mut ring = ring.lock().unwrap_or_else(|poison| poison.into_inner());
+        ring.extend(samples.iter().copied());
+        let excess = ring.len().saturating_sub(MAX_PCM_SAMPLES);
+        if excess > 0 {
+            let _ = ring.drain(..excess);
+        }
+    }
+
+    fn take_pcm(&self, kind: AudioKind) -> Vec<f32> {
+        let ring = match kind {
+            AudioKind::Mic => &self.mic_pcm,
+            AudioKind::System => &self.system_pcm,
+        };
+        let mut ring = ring.lock().unwrap_or_else(|poison| poison.into_inner());
+        let samples: Vec<f32> = ring.iter().copied().collect();
+        ring.clear();
+        samples
     }
 }
 
@@ -374,6 +407,12 @@ impl CaptureEngine {
 
     pub fn audio_levels(&self) -> AudioLevels {
         self.audio.levels()
+    }
+
+    /// Drain the PCM captured since the last call: interleaved stereo f32 at
+    /// [`PCM_SAMPLE_RATE`]. Empty when the device format is not convertible.
+    pub fn take_audio_pcm(&self, kind: AudioKind) -> Vec<f32> {
+        self.audio.take_pcm(kind)
     }
 
     pub fn status(&self) -> CaptureStatus {

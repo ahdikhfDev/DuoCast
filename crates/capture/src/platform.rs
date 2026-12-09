@@ -29,9 +29,11 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
     IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
+use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
@@ -718,27 +720,73 @@ fn run_audio_inner(
 
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
         .map_err(|err| capture_error("Audio client gagal diaktifkan", err))?;
-    let format = unsafe { client.GetMixFormat() }
-        .map_err(|err| capture_error("Format audio campuran tidak tersedia", err))?;
-
-    let format_info = unsafe { *format };
     let stream_flags = if kind == AudioKind::System {
         AUDCLNT_STREAMFLAGS_LOOPBACK
     } else {
         0
     };
-    let init_result = unsafe {
+    // Ask Windows to convert to f32 stereo 48 kHz so the mixer gets one
+    // format from every device. If the engine refuses, fall back to the mix
+    // format and only expose PCM when it already matches.
+    let desired = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+        nChannels: 2,
+        nSamplesPerSec: 48_000,
+        nAvgBytesPerSec: 48_000 * 8,
+        nBlockAlign: 8,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    };
+    let convert_flags =
+        stream_flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    let format_info = match unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            stream_flags,
+            convert_flags,
             10_000_000,
             0,
-            format,
+            &desired,
             None,
         )
+    } {
+        Ok(()) => desired,
+        Err(error) => {
+            tracing::warn!(?kind, %error, "audio auto-convert unavailable; using mix format");
+            let format = unsafe { client.GetMixFormat() }
+                .map_err(|err| capture_error("Format audio campuran tidak tersedia", err))?;
+            let info = unsafe { *format };
+            let init_result = unsafe {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    stream_flags,
+                    10_000_000,
+                    0,
+                    format,
+                    None,
+                )
+            };
+            unsafe { CoTaskMemFree(Some(format as *const std::ffi::c_void)) };
+            init_result.map_err(|err| capture_error("Audio client gagal diinisialisasi", err))?;
+            info
+        }
     };
-    unsafe { CoTaskMemFree(Some(format as *const std::ffi::c_void)) };
-    init_result.map_err(|err| capture_error("Audio client gagal diinisialisasi", err))?;
+    let rate = format_info.nSamplesPerSec;
+    let channels = format_info.nChannels;
+    let tag = format_info.wFormatTag;
+    let bits = format_info.wBitsPerSample;
+    let pcm_supported = rate == 48_000
+        && (1..=2).contains(&channels)
+        && (tag == WAVE_FORMAT_IEEE_FLOAT as u16 || tag == 1);
+    if !pcm_supported {
+        tracing::warn!(
+            ?kind,
+            rate,
+            channels,
+            tag,
+            bits,
+            "audio format is not PCM-convertible; meters only"
+        );
+    }
 
     let capture: IAudioCaptureClient = unsafe { client.GetService() }
         .map_err(|err| capture_error("Audio capture service tidak tersedia", err))?;
@@ -756,12 +804,23 @@ fn run_audio_inner(
                 .map_err(|err| capture_error("Audio buffer gagal dibaca", err))?;
 
             let silent = flags & 0x2 != 0;
-            let peak = if silent || data.is_null() {
-                0.0
+            let decoded = if silent || data.is_null() {
+                None
             } else {
-                unsafe { peak_of(data, frames, &format_info) }
+                unsafe { decode_stereo(data, frames, &format_info) }
+            };
+            let peak = match &decoded {
+                Some(samples) => peak_of_samples(samples),
+                None if silent || data.is_null() => 0.0,
+                None => unsafe { peak_of(data, frames, &format_info) },
             };
             shared.set(kind, meter_from_peak(peak));
+            if let Some(samples) = decoded {
+                shared.push_pcm(kind, &samples);
+            } else if silent && pcm_supported {
+                // Keep the ring continuous through silent packets.
+                shared.push_pcm(kind, &vec![0.0f32; frames as usize * 2]);
+            }
 
             unsafe { capture.ReleaseBuffer(frames) }
                 .map_err(|err| capture_error("Audio buffer gagal dilepas", err))?;
@@ -774,6 +833,79 @@ fn run_audio_inner(
     unsafe { client.Stop() }.ok();
     shared.set_active(kind, false);
     Ok(())
+}
+
+fn peak_of_samples(samples: &[f32]) -> f32 {
+    samples
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+}
+
+unsafe fn decode_stereo(data: *const u8, frames: u32, format: &WAVEFORMATEX) -> Option<Vec<f32>> {
+    let channels = format.nChannels as usize;
+    if !(1..=2).contains(&channels) || format.nSamplesPerSec != 48_000 {
+        return None;
+    }
+    let block_align = format.nBlockAlign as usize;
+    let bytes_per_sample = (format.wBitsPerSample / 8) as usize;
+    if block_align == 0 || !matches!(bytes_per_sample, 2..=4) {
+        return None;
+    }
+    let is_float = format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT as u16;
+    if bytes_per_sample == 4 && !is_float && format.wFormatTag != 1 {
+        return None;
+    }
+    let total = frames as usize * block_align;
+    if total == 0 {
+        return Some(Vec::new());
+    }
+    let data = unsafe { std::slice::from_raw_parts(data, total) };
+    let mut out = Vec::with_capacity(frames as usize * 2);
+    for frame in 0..frames as usize {
+        let base = frame * block_align;
+        let left = sample_at(data, base, bytes_per_sample, is_float);
+        let right = if channels > 1 {
+            sample_at(data, base + bytes_per_sample, bytes_per_sample, is_float)
+        } else {
+            left
+        };
+        out.push(left);
+        out.push(right);
+    }
+    Some(out)
+}
+
+fn sample_at(data: &[u8], offset: usize, bytes: usize, is_float: bool) -> f32 {
+    if offset + bytes > data.len() {
+        return 0.0;
+    }
+    match bytes {
+        2 => {
+            let raw = i16::from_le_bytes([data[offset], data[offset + 1]]);
+            f32::from(raw) / 32_768.0
+        }
+        3 => {
+            let raw =
+                i32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], 0]) << 8;
+            raw as f32 / 2_147_483_648.0
+        }
+        4 if is_float => f32::from_le_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]),
+        4 => {
+            let raw = i32::from_le_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ]);
+            raw as f32 / 2_147_483_648.0
+        }
+        _ => 0.0,
+    }
 }
 
 unsafe fn peak_of(data: *const u8, frames: u32, format: &WAVEFORMATEX) -> f32 {
@@ -824,4 +956,63 @@ unsafe fn peak_of(data: *const u8, frames: u32, format: &WAVEFORMATEX) -> f32 {
 
 fn capture_error(message: &str, error: windows::core::Error) -> CaptureError {
     CaptureError::new(ErrorCode::CaptureSourceLost, format!("{message}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn format(tag: u16, channels: u16, rate: u32, bits: u16, block_align: u16) -> WAVEFORMATEX {
+        WAVEFORMATEX {
+            wFormatTag: tag,
+            nChannels: channels,
+            nSamplesPerSec: rate,
+            nAvgBytesPerSec: rate * u32::from(block_align),
+            nBlockAlign: block_align,
+            wBitsPerSample: bits,
+            cbSize: 0,
+        }
+    }
+
+    #[test]
+    fn decodes_16_bit_stereo_to_f32() {
+        let mut data = Vec::new();
+        for sample in [0i16, 16_384, -16_384, 32_767] {
+            data.extend_from_slice(&sample.to_le_bytes());
+        }
+        let format = format(1, 2, 48_000, 16, 4);
+        let decoded = unsafe { decode_stereo(data.as_ptr(), 2, &format) }.expect("decode");
+        assert_eq!(decoded.len(), 4);
+        assert!((decoded[0]).abs() < 1e-6);
+        assert!((decoded[1] - 0.5).abs() < 1e-4);
+        assert!((decoded[2] + 0.5).abs() < 1e-4);
+        assert!((decoded[3] - 0.999_97).abs() < 1e-4);
+    }
+
+    #[test]
+    fn duplicates_mono_and_rejects_other_rates() {
+        let mut data = Vec::new();
+        for sample in [8_192i16, -8_192] {
+            data.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mono = format(1, 1, 48_000, 16, 2);
+        let decoded = unsafe { decode_stereo(data.as_ptr(), 2, &mono) }.expect("mono");
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded[0], decoded[1]);
+        assert_eq!(decoded[2], decoded[3]);
+
+        let wrong_rate = format(1, 1, 44_100, 16, 2);
+        assert!(unsafe { decode_stereo(data.as_ptr(), 2, &wrong_rate) }.is_none());
+    }
+
+    #[test]
+    fn decodes_float_stereo() {
+        let mut data = Vec::new();
+        for sample in [0.25f32, -0.25] {
+            data.extend_from_slice(&sample.to_le_bytes());
+        }
+        let format = format(3, 2, 48_000, 32, 8);
+        let decoded = unsafe { decode_stereo(data.as_ptr(), 1, &format) }.expect("float");
+        assert_eq!(decoded, vec![0.25, -0.25]);
+    }
 }
