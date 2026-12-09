@@ -365,7 +365,7 @@ Recording failure isolation:
 cargo run -p duocast -- --output-fail-test
 ```
 
-Observed: one deliberately broken recording slave (a directory path) was flagged `rekaman gagal; stream tetap berjalan (tmp)`, while the healthy recording still received 30 frames (H.264 + AAC, 59,954 bytes). This covers the "disk/recording failure must not stop the stream" requirement at the tee level; a runtime free-space monitor is still pending.
+Observed: one deliberately broken recording slave (a directory path) was flagged `rekaman gagal; stream tetap berjalan (tmp)`, while the healthy recording still received 30 frames (H.264 + AAC, 59,954 bytes). This covers the "disk/recording failure must not stop the stream" requirement at the tee level; a clean automatic stop of only the recording slave at the 500 MB threshold is still pending.
 
 Per-output recovery:
 
@@ -391,7 +391,7 @@ cargo run -p duocast -- --mode host --auto-live \
   --screenshot-frames 150 --data-dir ./tmp/live-shot
 ```
 
-[host-live-output.png](screenshots/host-live-output.png) shows `LIVE 00:01 · 1/1`, the per-output `Rekaman · h264_mf · 52 frame` row and the Stop button. The finalized MKV was 1920x1080 H.264 + AAC 48 kHz stereo, 54 frames in 0.92 s (60 fps), 75,521 bytes. Closing the window while live finalized the recording and wrote a `sessions` row (`avg_fps` 39.5, target 6000 kbps, 0 dropped, 0 output errors), proving the session history handoff.
+[host-live-output.png](screenshots/host-live-output.png) shows `LIVE 00:01 · 1/1`, the per-output `Rekaman · h264_mf · 52 frame` row and the Stop button. The finalized MKV was 1920x1080 H.264 + AAC 48 kHz stereo, 54 frames in 0.92 s (60 fps), 75,521 bytes. The screenshot/dev close finalized the recording and wrote a `sessions` row (`avg_fps` 39.5, target 6000 kbps, 0 dropped, 0 output errors); a normal window close while live now minimizes to the taskbar instead of stopping.
 
 ## What is deliberately not done
 
