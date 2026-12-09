@@ -15,8 +15,8 @@ pub mod replay;
 
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u16 = 1;
-pub const ALPN: &str = "duocast/1";
+pub const PROTOCOL_VERSION: u16 = 2;
+pub const ALPN: &str = "duocast/2";
 pub const RELAY_ALPN: &str = "duocast-relay/1";
 pub const MAX_CONTROL_MESSAGE: usize = 64 * 1024;
 

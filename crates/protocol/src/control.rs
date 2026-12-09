@@ -261,7 +261,7 @@ mod tests {
     fn samples() -> Vec<ControlMessage> {
         vec![
             ControlMessage::Hello {
-                proto: 1,
+                proto: 2,
                 room_id: "R7K2M9QX4A1B".into(),
                 device_name: "Laptop-Andi".into(),
                 platform: "windows".into(),
@@ -270,7 +270,7 @@ mod tests {
                 resume_token: Some("resume-token".into()),
             },
             ControlMessage::HelloAck {
-                proto: 1,
+                proto: 2,
                 host_name: "Studio-PC".into(),
                 pubkey: "BASE64".into(),
                 sas: "7K3M9Q".into(),

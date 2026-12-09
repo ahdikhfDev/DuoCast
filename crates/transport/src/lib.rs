@@ -25,7 +25,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use duocast_protocol::control::{ControlMessage, decode_frame, encode_frame};
 use duocast_protocol::crypto::{CipherState, Direction, KeyPair, SessionCipher, SessionKeys};
 use duocast_protocol::media::{
-    MAX_VIDEO_PAYLOAD, NONCE_LEN, TAG_LEN, VIDEO_HEADER_LEN, VideoFlags, VideoFrame, VideoHeader,
+    AudioFlags, AudioHeader, AudioPacket, MAX_VIDEO_PAYLOAD, NONCE_LEN, TAG_LEN, VIDEO_HEADER_LEN,
+    VideoFlags, VideoFrame, VideoHeader,
 };
 use duocast_protocol::{MAX_CONTROL_MESSAGE, PROTOCOL_VERSION, ReplayWindow};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -58,6 +59,8 @@ pub enum TransportError {
     CertificatePinMismatch,
     #[error("stream: {0}")]
     Stream(String),
+    #[error("datagram: {0}")]
+    Datagram(String),
     #[error("protocol: {0}")]
     Protocol(#[from] duocast_protocol::ProtocolError),
     #[error("handshake timeout: {0}")]
@@ -404,14 +407,17 @@ impl HostServer {
             )?),
             SessionCipher::new(keys.control_key(), Direction::AgentToHost)?,
         );
-        let media = SessionCipher::new(keys.media_key(), Direction::AgentToHost)?;
+        let video = SessionCipher::new(keys.video_key(), Direction::AgentToHost)?;
+        let audio = SessionCipher::new(keys.audio_key(), Direction::AgentToHost)?;
         info!(device = %device_name, sas = %sas, "pairing approved");
 
         Ok(HostSession {
             connection,
             control,
-            media,
+            video,
+            audio,
             replay: ReplayWindow::new(),
+            audio_replay: ReplayWindow::new(),
             peer: request,
             sas,
             resumed,
@@ -422,8 +428,10 @@ impl HostServer {
 pub struct AgentSession {
     connection: quinn::Connection,
     control: ControlChannel,
-    media: SessionCipher,
+    video: SessionCipher,
+    audio: SessionCipher,
     next_frame_id: u32,
+    next_audio_seq: u32,
     sas: String,
     host_name: String,
     resume_token: Option<String>,
@@ -604,14 +612,17 @@ impl AgentSession {
             )?),
             SessionCipher::new(keys.control_key(), Direction::HostToAgent)?,
         );
-        let media = SessionCipher::new(keys.media_key(), Direction::AgentToHost)?;
+        let video = SessionCipher::new(keys.video_key(), Direction::AgentToHost)?;
+        let audio = SessionCipher::new(keys.audio_key(), Direction::AgentToHost)?;
         info!(sas = %computed_sas, "pairing accepted");
 
         Ok(Self {
             connection,
             control,
-            media,
+            video,
+            audio,
             next_frame_id: 0,
+            next_audio_seq: 0,
             sas: computed_sas,
             host_name,
             resume_token: issued_token,
@@ -697,7 +708,7 @@ impl AgentSession {
     ) -> Result<u32, TransportError> {
         let frame_id = self.next_frame_id;
         let header = VideoHeader::new(flags, frame_id, timestamp_us, width, height);
-        let sealed = VideoFrame::seal(&self.media, header, payload)?;
+        let sealed = VideoFrame::seal(&self.video, header, payload)?;
         let mut send = self
             .connection
             .open_uni()
@@ -714,13 +725,36 @@ impl AgentSession {
             .ok_or_else(|| TransportError::Pairing("frame id habis".into()))?;
         Ok(frame_id)
     }
+
+    /// Send one encrypted Opus packet as a QUIC datagram. Audio is unreliable
+    /// by design; the Host jitter buffer handles loss and reordering.
+    pub fn send_audio(
+        &mut self,
+        flags: AudioFlags,
+        timestamp_us: u64,
+        payload: &[u8],
+    ) -> Result<u32, TransportError> {
+        let seq = self.next_audio_seq;
+        let header = AudioHeader::new(flags, seq, timestamp_us);
+        let packet = AudioPacket::seal(&self.audio, header, payload)?;
+        self.connection
+            .send_datagram(packet.into())
+            .map_err(|error| TransportError::Datagram(error.to_string()))?;
+        self.next_audio_seq = self
+            .next_audio_seq
+            .checked_add(1)
+            .ok_or_else(|| TransportError::Pairing("audio seq habis".into()))?;
+        Ok(seq)
+    }
 }
 
 pub struct HostSession {
     connection: quinn::Connection,
     control: ControlChannel,
-    media: SessionCipher,
+    video: SessionCipher,
+    audio: SessionCipher,
     replay: ReplayWindow,
+    audio_replay: ReplayWindow,
     peer: PairRequest,
     sas: String,
     resumed: bool,
@@ -757,7 +791,6 @@ impl HostSession {
         self.control.recv().await
     }
 
-    /// Move the control receive half to a background task.
     /// Split the control channel so a background task can send pings and
     /// keyframe requests while the session keeps receiving video.
     pub fn split_control(&mut self) -> Option<(ControlSender, ControlReceiver)> {
@@ -783,12 +816,62 @@ impl HostSession {
             .read_to_end(limit)
             .await
             .map_err(|error| TransportError::Stream(error.to_string()))?;
-        let (header, payload) = VideoFrame::open(&self.media, &bytes)?;
+        let (header, payload) = VideoFrame::open(&self.video, &bytes)?;
         if !self.replay.check_and_update(header.frame_id) {
             return Err(TransportError::Replay(header.frame_id));
         }
         Ok((header, payload))
     }
+
+    /// Receive one encrypted Opus packet from a QUIC datagram. Duplicates and
+    /// packets older than the replay window are rejected.
+    pub async fn recv_audio(&mut self) -> Result<(AudioHeader, Vec<u8>), TransportError> {
+        let bytes = self
+            .connection
+            .read_datagram()
+            .await
+            .map_err(|error| TransportError::Datagram(error.to_string()))?;
+        let (header, payload) = AudioPacket::open(&self.audio, &bytes)?;
+        if !self.audio_replay.check_and_update(header.seq) {
+            return Err(TransportError::Replay(header.seq));
+        }
+        Ok((header, payload))
+    }
+
+    /// Receive whichever media packet arrives first. Video uses a uni stream,
+    /// audio uses a datagram, and both are decrypted with the same media key.
+    pub async fn recv_media(&mut self) -> Result<MediaPacket, TransportError> {
+        let connection = self.connection.clone();
+        let limit = MAX_VIDEO_PAYLOAD + VIDEO_HEADER_LEN + NONCE_LEN + TAG_LEN;
+        tokio::select! {
+            video = connection.accept_uni() => {
+                let mut recv = video.map_err(|error| TransportError::Stream(error.to_string()))?;
+                let bytes = recv
+                    .read_to_end(limit)
+                    .await
+                    .map_err(|error| TransportError::Stream(error.to_string()))?;
+                let (header, payload) = VideoFrame::open(&self.video, &bytes)?;
+                if !self.replay.check_and_update(header.frame_id) {
+                    return Err(TransportError::Replay(header.frame_id));
+                }
+                Ok(MediaPacket::Video(header, payload))
+            }
+            datagram = connection.read_datagram() => {
+                let bytes = datagram.map_err(|error| TransportError::Datagram(error.to_string()))?;
+                let (header, payload) = AudioPacket::open(&self.audio, &bytes)?;
+                if !self.audio_replay.check_and_update(header.seq) {
+                    return Err(TransportError::Replay(header.seq));
+                }
+                Ok(MediaPacket::Audio(header, payload))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum MediaPacket {
+    Video(VideoHeader, Vec<u8>),
+    Audio(AudioHeader, Vec<u8>),
 }
 
 pub struct ControlSender {
@@ -966,6 +1049,8 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     config.keep_alive_interval(Some(Duration::from_secs(2)));
     config.max_concurrent_uni_streams(1024u32.into());
     config.max_concurrent_bidi_streams(256u32.into());
+    config.datagram_receive_buffer_size(Some(256 * 1024));
+    config.datagram_send_buffer_size(256 * 1024);
     Arc::new(config)
 }
 
@@ -1188,6 +1273,18 @@ mod tests {
         assert_eq!(header.height, 540);
         assert!(header.flags.is_keyframe());
         assert_eq!(received, payload);
+
+        let audio = vec![0xCD; 320];
+        let seq = agent
+            .send_audio(AudioFlags::empty(), 1_234_567, &audio)
+            .expect("send audio");
+        let (audio_header, audio_payload) = timeout(Duration::from_secs(2), host.recv_audio())
+            .await
+            .expect("audio timeout")
+            .expect("audio");
+        assert_eq!(audio_header.seq, seq);
+        assert_eq!(audio_header.timestamp_us, 1_234_567);
+        assert_eq!(audio_payload, audio);
 
         agent
             .send_control(&ControlMessage::Bye {

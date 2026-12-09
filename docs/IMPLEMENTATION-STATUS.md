@@ -165,11 +165,11 @@ duocast-compositor  7 passed (4 of them read pixels back from a real GPU)
 duocast-core       56 passed
 duocast-protocol   30 passed
 duocast-storage    12 passed
-duocast-transport  10 passed (QUIC, expiry, rate limit, resume token, certificate pin)
+duocast-transport  10 passed (QUIC, expiry, rate limit, resume token, certificate pin, audio datagram)
 duocast-session     7 passed (H.264 link, keyframe, RTT/stats, adaptive bitrate, resume, pin fallback, Host-restart reconnect)
-duocast-audio       7 passed (gain, mix/limit, mute fade, sine RMS, WAV, Opus round-trip)
+duocast-audio      10 passed (gain, mix/limit, mute fade, sine RMS, WAV, Opus, jitter)
 duocast-ui          2 passed (monitor hotplug selection)
-total             142 passed, 0 failed
+total             145 passed, 0 failed
 ```
 
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass.
@@ -191,7 +191,7 @@ total             142 passed, 0 failed
 
 | DoD item | Status | Evidence |
 |---|---|---|
-| QUIC endpoint + TLS 1.3 | **Done** | `crates/transport`; `quinn` + rustls, ALPN `duocast/1`, self-signed cert, 10 s idle / 2 s keepalive |
+| QUIC endpoint + TLS 1.3 | **Done** | `crates/transport`; `quinn` + rustls, ALPN `duocast/2`, self-signed cert, 10 s idle / 2 s keepalive. Version 2 separates the video and audio AEAD keys. |
 | Pairing room + code gate | **Done** | `Hello` carries `roomId` + `pairCode`; wrong room → `ROOM_NOT_FOUND`, wrong code → `UNAUTHORIZED` before `HelloAck` |
 | Manual `IP + 6-digit code` join | **Done** | empty room id in `Hello`; Host returns its room in `HelloAck` so both derive the same HKDF salt |
 | Host approval gate | **Done** | Host panel shows device, platform, remote address and SAS with Setujui/Tolak; rejection reaches the Agent as `PAIR_REJECTED` |
@@ -206,7 +206,7 @@ total             142 passed, 0 failed
 | Trusted-session resume | **Done** | The Host issues a 32-byte token after the first approval; the Agent stores it in memory and presents it on reconnect. A matching token skips both the 10-minute code window and the approval dialog, and survives until the Host process restarts. UI shows "tersambung ulang". Tests: `resume_token_skips_a_second_approval`, `resume_token_comparison_is_exact`, `agent_resumes_without_a_second_approval` |
 | TLS certificate pinning | **Done** | The first successful handshake records the Host leaf SHA-256 fingerprint (TOFU, authenticated by the code + SAS + approval). The Agent loads it from the SQLite `devices` table keyed by `IP:port` before connecting and saves it after every successful handshake. Reconnects require the same certificate; a mismatch emits `CertificateChanged`, clears the pin/token and asks for a new approval. Tests: `certificate_pin_blocks_a_different_host`, `trusted_device_fingerprint_round_trips`, `wrong_saved_pin_falls_back_to_approval` |
 | mDNS discovery | **Done** | Host advertises `_duocast._udp.local.` with room/proto/host; Agent browses, prefers an address on its own subnet, and fills IP + room in the UI. Pair code is not advertised. |
-| Discovery test | **Done** | `--discover-test` found `THIRTY` at `192.168.1.200:47800`, room `D6P27N4A508D`, proto 1 |
+| Discovery test | **Done** | `--discover-test` found `THIRTY` at `192.168.1.200:47800`, room `D6P27N4A508D`, proto 1 at the time (current protocol version is 2) |
 | Monitor hotplug | **Done (logic)** | The UI re-enumerates monitors every 2 s while capture is wanted. A removed selected display falls back to the primary monitor and restarts capture; when every display is gone it waits and restarts on the next one. Tests: `monitor_resolution_keeps_the_selected_display`, `monitor_resolution_falls_back_to_primary`. A physical unplug/replug test is still pending. |
 | Keyframe request | **Done** | Host sends `request_keyframe` on session start and decode error; Agent receives it on a background control task, forces an OpenH264 IDR, and the UI shows `IDR` on the next frame |
 | RTT + peer stats | **Done** | Host pings once a second and derives RTT from the encrypted `Pong`; the Agent reports send bitrate/fps once a second; the Host UI shows `RTT x ms · y.y Mbps · z.z fps`, the Agent shows RTT and its encoder target |
@@ -280,9 +280,10 @@ The Agent UI screenshot with the discovered Host list and auto-filled address is
 | PCM capture + ring buffer | **Done** | WASAPI asks Windows for f32 stereo 48 kHz with `AUTOCONVERTPCM`; each capture thread pushes into a 2-second ring. The mix test captured 91,680 system frames and 77,280 mic frames in 2 s, mixed peak 0.241, RMS 0.066, and wrote a 378,284-byte WAV. The mic was silent (peak 0) on this machine. Tests: 16-bit/float/mono decode, wrong-rate rejection. |
 | Deterministic mix check | **Done** | `cargo run -p duocast -- --audio-mix-test --audio-mix-save ./tmp/audio-mix.wav` mixes 440 Hz mic + 880 Hz PC at -6 dB: peak 0.643, RMS 0.203, 96,044-byte WAV. |
 | Resampler for non-48 kHz devices | Not done | The auto-convert path covers normal Windows devices; a non-convertible mix format currently falls back to meters only. |
-| Opus encode/decode | **Done (codec)** | `opus-pure` (BSD-3, pure Rust) wrapper in `duocast-audio`: 48 kHz stereo, 20 ms / 960-sample frames, 128 kbps target. `--audio-opus-test` round-tripped 1 s of a 1 kHz tone: 50 packets, 16,370 bytes = 130.96 kbps, decoded peak 0.504, RMS 0.352. Transport + jitter buffer still pending. |
-| Audio transport envelope | Not done | Needs an encrypted audio frame on the QUIC session and loss/PLC handling. |
-| Laptop audio + jitter buffer | Not done | Depends on the audio transport. |
+| Opus encode/decode | **Done** | `opus-pure` (BSD-3, pure Rust) wrapper in `duocast-audio`: 48 kHz stereo, 20 ms / 960-sample frames, 128 kbps target. `--audio-opus-test` round-tripped 1 s of a 1 kHz tone: 50 packets, 16,370 bytes = 130.96 kbps, decoded peak 0.504, RMS 0.352. |
+| Audio transport envelope | **Done** | Encrypted `AudioPacket` over QUIC datagrams (`send_audio`/`recv_audio`, audio replay window, `recv_media`). `--audio-link-test` sent 50 Opus packets through real QUIC: 50 received, 0 gaps, 130.96 kbps, decoded RMS 0.352. |
+| Jitter buffer | **Done (core)** | Sequence-ordered buffer with 60 ms startup depth, late/duplicate drop and gap skipping. Tests: out-of-order startup, lost packet, late/duplicate/excess frames. Clock-paced playback and PLC are next. |
+| Laptop audio + clock-paced playback | Not done | The link and buffer exist; a mixer clock must consume frames and decode in order. |
 | Three-channel mix with the laptop over QUIC | Not done | Mixer is ready; laptop source is missing. |
 | A/V sync <80 ms | Not done | Depends on audio timestamps and the clock mapping. |
 
@@ -324,7 +325,7 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 15. **Discovery depends on multicast** — mDNS needs UDP 5353 multicast; public Wi-Fi/VLANs may block it. Manual `IP + code` remains the fallback. The Host binds `0.0.0.0:47800` and Windows Firewall must allow both mDNS and the QUIC port.
 16. **Trusted resume is process-scoped** — a matching token skips the approval dialog and the expired code window, but only while the same Host process runs. A Host restart clears the token and the Agent falls back to the 6-digit code + approval. The token lives only in Agent memory, so an Agent restart also requires approval. Rate-limit blocks are per Host process and reset on restart.
 17. **Adaptive bitrate is heuristic** — it reacts to RTT, fps and the Agent's reported send bitrate, not measured packet loss or an explicit bandwidth probe, and it recreates the OpenH264 encoder on each change. Validate the policy on a real two-machine LAN before trusting the numbers.
-18. **Audio capture is Windows-only and partially validated** — WASAPI auto-convert provides f32 stereo 48 kHz, and the two-second ring test captured 91,680 system frames (played tone) and 77,280 mic frames (silent). Non-convertible/non-48 kHz formats still fall back to meters only; resampling and device hotplug are missing. The Opus codec is validated in isolation but not yet on the wire.
+18. **Audio capture is Windows-only and partially validated** — WASAPI auto-convert provides f32 stereo 48 kHz, and the two-second ring test captured 91,680 system frames (played tone) and 77,280 mic frames (silent). Non-convertible/non-48 kHz formats still fall back to meters only; resampling and device hotplug are missing. Opus + encrypted datagrams + the jitter buffer are validated on loopback (`--audio-link-test`), but the UI does not consume the audio path yet and there is no clock-paced playback or PLC.
 
 ## Next phase — finish Phase 4
 
@@ -339,6 +340,6 @@ The app labels these boundaries. **Go Live** explains that encoder/RTMP are Phas
 ## Phase 5 next
 
 1. Add a resampler fallback for devices that cannot auto-convert to 48 kHz, and fill silent gaps from a mixer clock.
-2. Add an encrypted audio frame on the QUIC session (timestamp + Opus packet) and a jitter buffer with PLC.
+2. Wire the audio path into the live Agent/Host UI with a clock-paced jitter consumer and PLC.
 3. Feed the laptop Opus stream into the third mixer channel and add the jitter buffer.
 4. Map audio timestamps to the Host clock and measure A/V sync (target <80 ms p95).

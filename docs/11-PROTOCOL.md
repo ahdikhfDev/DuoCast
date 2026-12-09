@@ -2,7 +2,7 @@
 
 ## Versioning
 
-- `protoVersion = 1`; ditempel di `hello` dan header media.
+- `protoVersion = 2`; ditempel di `hello` dan header media. Versi 2 memisahkan kunci AEAD video dan audio (nonce video dan audio tidak boleh berbagi kunci).
 - Perubahan breaking menaikkan versi mayor; klien menolak versi yang tidak dikenal dengan `PROTOCOL_MISMATCH`.
 - Penambahan field opsional memakai serde default; jangan mengubah arti field lama.
 - Relay tetap meneruskan versi apa pun (opaque), tetapi room hanya menerima versi yang sama.
@@ -38,7 +38,7 @@ Contoh `hello`:
 ```json
 {
   "type": "hello",
-  "proto": 1,
+  "proto": 2,
   "roomId": "R7K2M9QX4A1B",
   "deviceName": "Laptop-Andi",
   "platform": "windows",
@@ -127,7 +127,7 @@ Contoh `hello`:
 
 ## Compatibility rules
 
-- Versi 1 hanya mendukung 1 Agent, 1 video stream, 1 audio stream, 1 kontrol stream.
+- Versi 2 hanya mendukung 1 Agent, 1 video stream, 1 audio stream, 1 kontrol stream.
 - Menambah sumber video harus menaikkan versi minor + field `sourceId`; jangan memakai ulang `frameId` global tanpa `sourceId`.
 - Jangan mengubah format header tanpa versi baru; relay boleh meneruskan, peer lama akan menolak dengan `PROTOCOL_MISMATCH`.
 

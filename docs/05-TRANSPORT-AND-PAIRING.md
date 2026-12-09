@@ -42,7 +42,7 @@ Aturan:
 
 ### Status implementasi Phase 4 (core)
 
-- `crates/transport` sudah menjalankan QUIC (`quinn`, TLS 1.3, ALPN `duocast/1`), room code + approval, X25519 → HKDF → ChaCha20-Poly1305, control terenkripsi dan satu uni stream per frame video.
+- `crates/transport` sudah menjalankan QUIC (`quinn`, TLS 1.3, ALPN `duocast/2`), room code + approval, X25519 → HKDF → ChaCha20-Poly1305, control terenkripsi, satu uni stream per frame video dan datagram Opus untuk audio.
 - `crates/session` menyambungkan transport ke UI: Host mendengarkan di UDP 47800, Agent connect dengan `IP:port` + 6 digit, Host menampilkan device/SAS untuk Setujui/Tolak.
 - Jalur preview sudah hidup: capture CPU Agent → OpenH264 15 fps (4 Mbps, screen content) → QUIC → Host decode → source laptop di compositor. Screenshot: [host-linked.png](screenshots/host-linked.png), [agent-linked.png](screenshots/agent-linked.png).
 - `--transport-test` membuktikan Host + Agent di satu mesin: SAS sama, 4 KiB frame terenkripsi diterima utuh, ping kontrol terenkripsi, sekitar 4 ms di loopback.
@@ -56,7 +56,7 @@ Aturan:
 | Parameter | Nilai awal |
 |---|---|
 | Library | `quinn` + `rustls` (TLS 1.3) |
-| ALPN | `duocast/1` |
+| ALPN | `duocast/2` |
 | Port LAN | UDP 47800 (fallback acak) |
 | Port relay | UDP 443 |
 | Idle timeout | 10 detik |

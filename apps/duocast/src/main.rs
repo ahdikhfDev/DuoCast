@@ -18,7 +18,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
 use duocast_audio::{
-    CHANNELS, ChannelConfig, LIMIT, Mixer, OPUS_FRAME_SAMPLES, OpusCodec,
+    CHANNELS, ChannelConfig, JitterBuffer, LIMIT, Mixer, OPUS_FRAME_SAMPLES, OpusCodec,
     SAMPLE_RATE as AUDIO_SAMPLE_RATE, encode_pcm16_wav, tone_stereo,
 };
 use duocast_capture::{AudioKind, CaptureEngine, CaptureStatus};
@@ -34,7 +34,7 @@ use duocast_protocol::{
     ReplayWindow,
     control::{ControlMessage, decode_frame, encode_frame},
     crypto::{Direction, KeyPair, SessionCipher, SessionKeys},
-    media::{VideoFlags, VideoFrame, VideoHeader},
+    media::{AudioFlags, VideoFlags, VideoFrame, VideoHeader},
 };
 use duocast_session::Discovery;
 use duocast_storage::Database;
@@ -106,6 +106,19 @@ fn run() -> anyhow::Result<()> {
             .unwrap_or(false)
         {
             anyhow::bail!("tidak ada Host DuoCast ditemukan di LAN");
+        }
+        return Ok(());
+    }
+
+    if cli.audio_link_test || cli.audio_link_save.is_some() {
+        let report = audio_link_test(&cli)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report
+            .get("ok")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("audio link test gagal: paket hilang atau decode di luar batas");
         }
         return Ok(());
     }
@@ -387,7 +400,7 @@ fn headless_report(
         serde_json::json!({ "ok": sas_a == sas_b && sas_a.len() == 6, "sas": sas_a }),
     );
 
-    let cipher = SessionCipher::new(keys.media_key(), Direction::AgentToHost)?;
+    let cipher = SessionCipher::new(keys.video_key(), Direction::AgentToHost)?;
     let header = VideoHeader::new(VideoFlags::keyframe(), 1, 0, 320, 180);
     let sealed = VideoFrame::seal(&cipher, header, b"headless-h264")?;
     let (decoded_header, payload) = VideoFrame::open(&cipher, &sealed)?;
@@ -545,6 +558,100 @@ fn capture_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
 /// that a self-capture screenshot produces.
 /// End-to-end QUIC check: Host + Agent in one process, pairing approval,
 /// encrypted control and one encrypted video frame.
+fn audio_link_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let room = HostRoom {
+            room_id: "AUDIOLINK1".into(),
+            pair_code: "123456".into(),
+            host_name: "Studio-PC".into(),
+        };
+        let join = JoinRoom {
+            room_id: room.room_id.clone(),
+            pair_code: room.pair_code.clone(),
+        };
+        let server = HostServer::bind(
+            "127.0.0.1:0".parse()?,
+            room,
+            Arc::new(AutoApprover { approved: true }),
+        )?;
+        let addr = server.local_addr()?;
+        let (mut host, mut agent) = tokio::try_join!(
+            server.accept(),
+            AgentSession::connect(addr, join, "Laptop-Test", "windows")
+        )?;
+
+        let mut codec = OpusCodec::new()?;
+        let mut phase = 0.0;
+        let mut tone = Vec::new();
+        tone_stereo(
+            440.0,
+            0.5,
+            AUDIO_SAMPLE_RATE as usize,
+            &mut tone,
+            &mut phase,
+        );
+        let mut encoded_bytes = 0usize;
+        let mut sent = 0usize;
+        for (index, frame) in tone
+            .as_chunks::<{ OPUS_FRAME_SAMPLES * CHANNELS }>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let packet = codec.encode(frame)?.to_vec();
+            encoded_bytes += packet.len();
+            agent.send_audio(AudioFlags::empty(), index as u64 * 20_000, &packet)?;
+            sent += 1;
+        }
+
+        let mut jitter = JitterBuffer::new(3);
+        let mut received = 0usize;
+        let mut decoded = Vec::new();
+        for _ in 0..sent {
+            let (header, packet) =
+                tokio::time::timeout(Duration::from_secs(2), host.recv_audio()).await??;
+            jitter.push(header.seq, packet);
+            received += 1;
+            while let Some(packet) = jitter.pop() {
+                decoded.extend_from_slice(codec.decode(&packet)?);
+            }
+        }
+        while let Some(packet) = jitter.pop() {
+            decoded.extend_from_slice(codec.decode(&packet)?);
+        }
+        let peak = peak_level(&decoded);
+        let rms = rms(&decoded);
+        let kbps = encoded_bytes as f32 * 8.0 / 1_000.0;
+        let gaps = jitter.gaps();
+        let wav_path = cli.audio_link_save.as_ref().map(|path| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).ok();
+            }
+            std::fs::write(path, encode_pcm16_wav(&decoded)).ok();
+            path.display().to_string()
+        });
+        server.close();
+
+        Ok(serde_json::json!({
+            "ok": received == sent && rms > 0.2 && (60.0..220.0).contains(&kbps),
+            "listen": addr.to_string(),
+            "sent": sent,
+            "received": received,
+            "gaps": gaps,
+            "bytes": encoded_bytes,
+            "kbps": kbps,
+            "decoded_frames": decoded.len() / CHANNELS,
+            "peak": peak,
+            "rms": rms,
+            "wav": wav_path,
+        }))
+    })
+}
+
 fn audio_opus_test(cli: &Cli) -> anyhow::Result<serde_json::Value> {
     let mut codec = OpusCodec::new()?;
     let mut phase = 0.0;

@@ -3,7 +3,8 @@
 //!
 //! Every frame is self-describing and authenticated. The fixed header is the AEAD
 //! additional data; the nonce is carried explicitly so a receiver can reject a
-//! direction/counter mismatch before decrypting.
+//! direction/counter mismatch before decrypting. Video and audio use separate
+//! session keys because their counters are independent.
 
 use crate::ProtocolError;
 use crate::crypto::SessionCipher;
@@ -58,6 +59,14 @@ pub struct AudioFlags(pub u8);
 impl AudioFlags {
     pub const DISCONTINUITY: u8 = 1 << 0;
     pub const CONFIG: u8 = 1 << 1;
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn discontinuity() -> Self {
+        Self(Self::DISCONTINUITY)
+    }
 
     pub const fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
@@ -330,7 +339,12 @@ mod tests {
 
     fn cipher(direction: Direction) -> SessionCipher {
         let keys = SessionKeys::derive("ROOM", [1u8; 32], [2u8; 32], [3u8; 32]).unwrap();
-        SessionCipher::new(keys.media_key(), direction).unwrap()
+        SessionCipher::new(keys.video_key(), direction).unwrap()
+    }
+
+    fn audio_cipher(direction: Direction) -> SessionCipher {
+        let keys = SessionKeys::derive("ROOM", [1u8; 32], [2u8; 32], [3u8; 32]).unwrap();
+        SessionCipher::new(keys.audio_key(), direction).unwrap()
     }
 
     #[test]
@@ -394,7 +408,7 @@ mod tests {
 
     #[test]
     fn audio_packet_round_trip_and_size_limit() {
-        let cipher = cipher(Direction::AgentToHost);
+        let cipher = audio_cipher(Direction::AgentToHost);
         let header = AudioHeader::new(AudioFlags(0), 33, 4_000_000);
         let packet = AudioPacket::seal(&cipher, header, &[0xAB; 320]).unwrap();
         assert!(packet.len() <= MAX_AUDIO_PACKET);

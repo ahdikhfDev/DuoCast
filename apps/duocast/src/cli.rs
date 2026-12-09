@@ -118,6 +118,14 @@ pub struct Cli {
     #[arg(long, value_name = "WAV")]
     pub audio_opus_save: Option<PathBuf>,
 
+    /// Phase 5 link check: Opus over QUIC datagrams + jitter buffer.
+    #[arg(long)]
+    pub audio_link_test: bool,
+
+    /// Save the decoded linked audio to a 16-bit WAV.
+    #[arg(long, value_name = "WAV")]
+    pub audio_link_save: Option<PathBuf>,
+
     /// Development helper: start screen capture on launch (used for UI screenshots).
     #[arg(long, hide = true)]
     pub auto_capture: bool,

@@ -83,7 +83,8 @@ impl fmt::Debug for KeyPair {
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SessionKeys {
     control: [u8; 32],
-    media: [u8; 32],
+    video: [u8; 32],
+    audio: [u8; 32],
     sas_key: [u8; 32],
 }
 
@@ -101,18 +102,22 @@ impl SessionKeys {
 
         let hkdf = Hkdf::<Sha256>::new(Some(&salt), &shared_secret);
         let mut control = [0u8; 32];
-        let mut media = [0u8; 32];
+        let mut video = [0u8; 32];
+        let mut audio = [0u8; 32];
         let mut sas_key = [0u8; 32];
         hkdf.expand(b"duocast/control/v1", &mut control)
             .map_err(|_| ProtocolError::Internal("HKDF control expand".into()))?;
-        hkdf.expand(b"duocast/media/v1", &mut media)
-            .map_err(|_| ProtocolError::Internal("HKDF media expand".into()))?;
+        hkdf.expand(b"duocast/video/v1", &mut video)
+            .map_err(|_| ProtocolError::Internal("HKDF video expand".into()))?;
+        hkdf.expand(b"duocast/audio/v1", &mut audio)
+            .map_err(|_| ProtocolError::Internal("HKDF audio expand".into()))?;
         hkdf.expand(b"duocast/sas/v1", &mut sas_key)
             .map_err(|_| ProtocolError::Internal("HKDF SAS expand".into()))?;
 
         Ok(Self {
             control,
-            media,
+            video,
+            audio,
             sas_key,
         })
     }
@@ -121,8 +126,15 @@ impl SessionKeys {
         &self.control
     }
 
-    pub fn media_key(&self) -> &[u8; 32] {
-        &self.media
+    /// Video frames use a separate AEAD key from audio so their independent
+    /// counters can never reuse a nonce.
+    pub fn video_key(&self) -> &[u8; 32] {
+        &self.video
+    }
+
+    /// Audio datagrams use a separate AEAD key from video.
+    pub fn audio_key(&self) -> &[u8; 32] {
+        &self.audio
     }
 
     /// Six-character Crockford base32 verification code.
@@ -143,7 +155,8 @@ impl fmt::Debug for SessionKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionKeys")
             .field("control", &"<redacted>")
-            .field("media", &"<redacted>")
+            .field("video", &"<redacted>")
+            .field("audio", &"<redacted>")
             .field("sas", &self.sas())
             .finish()
     }
@@ -322,11 +335,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(host_keys.control_key(), agent_keys.control_key());
-        assert_eq!(host_keys.media_key(), agent_keys.media_key());
+        assert_eq!(host_keys.video_key(), agent_keys.video_key());
+        assert_eq!(host_keys.audio_key(), agent_keys.audio_key());
         assert_eq!(host_keys.sas(), agent_keys.sas());
         assert_eq!(host_keys.sas().len(), 6);
         assert!(host_keys.sas().bytes().all(|b| CROCKFORD.contains(&b)));
-        assert_ne!(host_keys.control_key(), host_keys.media_key());
+        assert_ne!(host_keys.control_key(), host_keys.video_key());
+        assert_ne!(host_keys.video_key(), host_keys.audio_key());
     }
 
     #[test]
@@ -353,7 +368,7 @@ mod tests {
         let (host, agent, shared) = fixed_pair();
         let keys =
             SessionKeys::derive("ROOM", host.public_bytes(), agent.public_bytes(), shared).unwrap();
-        let cipher = SessionCipher::new(keys.media_key(), Direction::HostToAgent).unwrap();
+        let cipher = SessionCipher::new(keys.video_key(), Direction::HostToAgent).unwrap();
         let aad = b"header";
         let sealed = cipher.seal(7, aad, b"payload").unwrap();
         assert_eq!(cipher.open(7, aad, &sealed).unwrap(), b"payload");
