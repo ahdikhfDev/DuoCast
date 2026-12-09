@@ -73,6 +73,15 @@ pub struct Levels {
     pub rms: f32,
 }
 
+/// Peak and RMS for an interleaved sample block.
+pub fn levels(samples: &[f32]) -> Levels {
+    let mut stats = Stats::default();
+    for sample in samples {
+        stats.push(*sample);
+    }
+    stats.levels()
+}
+
 /// Levels for every channel plus the mixed output.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MixLevels {

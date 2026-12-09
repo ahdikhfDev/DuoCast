@@ -8,11 +8,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use duocast_audio::{ChannelConfig, Levels, Mixer};
 use duocast_capture::{
-    AudioLevels, CaptureEngine, CaptureStatus, MonitorInfo, SharedFrame, SharedTextureInfo,
+    AudioKind, AudioLevels, CaptureEngine, CaptureStatus, MonitorInfo, SharedFrame,
+    SharedTextureInfo,
 };
 use duocast_compositor::Compositor;
-use duocast_core::config::Config;
+use duocast_core::config::{AudioConfig, Config};
 use duocast_core::error::UiError;
 use duocast_core::ids::{format_pair_code, new_pair_code, normalize_pair_code};
 use duocast_core::paths::AppPaths;
@@ -147,6 +149,9 @@ pub struct DuoCastApp {
     pub capture_frame_size: Option<(u32, u32)>,
     pub last_capture_sequence: u64,
     pub audio_levels: AudioLevels,
+    pub mixer: Mixer,
+    pub mix_levels: Levels,
+    pub remote_audio_levels: Levels,
     pub monitors: Vec<MonitorInfo>,
     pub selected_monitor: usize,
     pub capture_intent: bool,
@@ -246,6 +251,9 @@ impl DuoCastApp {
             capture_frame_size: None,
             last_capture_sequence: 0,
             audio_levels: AudioLevels::default(),
+            mixer: Mixer::new(),
+            mix_levels: Levels::default(),
+            remote_audio_levels: Levels::default(),
             monitors: CaptureEngine::list_monitors(),
             selected_monitor: 0,
             capture_intent: false,
@@ -668,6 +676,11 @@ impl DuoCastApp {
     }
 
     fn sync_links(&mut self) {
+        self.remote_audio_levels = self
+            .host_link
+            .as_ref()
+            .map(|link| link.audio_level())
+            .unwrap_or_default();
         if self.host_link.is_some()
             && !self.host_trusted_peer
             && self.host_started_at.elapsed() >= duocast_session::PAIRING_TTL
@@ -1101,6 +1114,31 @@ impl DuoCastApp {
         let slot_flags = engine.shared_slot_flags();
         self.audio_levels = levels;
 
+        let mic_pcm = engine.take_audio_pcm(AudioKind::Mic);
+        let system_pcm = engine.take_audio_pcm(AudioKind::System);
+        if self.mode == AppMode::Agent {
+            if let Some(link) = self.agent_link.as_ref()
+                && self.agent_link_sas.is_some()
+            {
+                link.submit_audio(system_pcm);
+            }
+        } else {
+            let remote = self
+                .host_link
+                .as_ref()
+                .map(|link| link.take_audio_pcm())
+                .unwrap_or_default();
+            if let Some(level) = mix_audio(
+                &mut self.mixer,
+                &self.config.audio,
+                &mic_pcm,
+                &system_pcm,
+                &remote,
+            ) {
+                self.mix_levels = level;
+            }
+        }
+
         match status {
             CaptureStatus::Error { code, message } => {
                 self.capture.take();
@@ -1510,8 +1548,16 @@ impl DuoCastApp {
                     widgets::separator_vertical(ui);
                     ui.add_space(10.0);
                     widgets::stat_pill(ui, "UI", &format!("{:.0} fps", self.ui_fps()), false);
-                    widgets::stat_pill(ui, "RTT", "—", false);
-                    widgets::stat_pill(ui, "Bitrate", "—", false);
+                    let rtt = self
+                        .host_rtt_ms
+                        .map(|rtt| format!("{rtt} ms"))
+                        .unwrap_or_else(|| "—".to_owned());
+                    let bitrate = self
+                        .host_peer_stats
+                        .map(|(kbps, _)| format!("{:.1} Mbps", kbps as f32 / 1000.0))
+                        .unwrap_or_else(|| "—".to_owned());
+                    widgets::stat_pill(ui, "RTT", &rtt, false);
+                    widgets::stat_pill(ui, "Bitrate", &bitrate, false);
                     widgets::stat_pill(ui, "Drop", "0", false);
                     widgets::stat_pill(ui, "CPU", "—", false);
                     widgets::stat_pill(ui, "GPU", "—", false);
@@ -1719,6 +1765,37 @@ impl eframe::App for DuoCastApp {
 
 pub fn default_agent_code() -> String {
     format_pair_code(&new_pair_code())
+}
+
+fn mix_audio(
+    mixer: &mut Mixer,
+    config: &AudioConfig,
+    mic: &[f32],
+    system: &[f32],
+    remote: &[f32],
+) -> Option<Levels> {
+    let frames = mic.len().max(system.len()).max(remote.len()) / 2;
+    if frames == 0 {
+        return None;
+    }
+    let samples = frames * 2;
+    let mut mic_block = vec![0.0f32; samples];
+    let mut system_block = vec![0.0f32; samples];
+    let mut remote_block = vec![0.0f32; samples];
+    mic_block[..mic.len()].copy_from_slice(mic);
+    system_block[..system.len()].copy_from_slice(system);
+    remote_block[..remote.len()].copy_from_slice(remote);
+    let mut out = vec![0.0f32; samples];
+    mixer.set_configs(
+        ChannelConfig::new(config.mic_gain_db, config.mic_muted),
+        ChannelConfig::new(config.pc_gain_db, config.pc_muted),
+        ChannelConfig::new(config.laptop_gain_db, config.laptop_muted),
+    );
+    Some(
+        mixer
+            .mix(&mic_block, &system_block, &remote_block, &mut out)
+            .mix,
+    )
 }
 
 fn resolve_monitor(monitors: &[MonitorInfo], selected_name: Option<&str>) -> Option<usize> {

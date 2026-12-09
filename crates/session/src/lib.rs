@@ -5,6 +5,7 @@
 //! remote frame. The video payload is H.264 Annex B, encoded and decoded
 //! in-process with OpenH264; the QUIC frame envelope is unchanged.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,11 +16,12 @@ use std::time::{Duration, Instant};
 mod discovery;
 pub use discovery::{DiscoveredHost, Discovery};
 
+use duocast_audio::{JitterBuffer, Levels, OPUS_FRAME_SAMPLES, OpusCodec, levels};
 use duocast_core::ids::{new_pair_code, new_room_id};
-use duocast_protocol::{ControlMessage, VideoFlags};
+use duocast_protocol::{AudioFlags, ControlMessage, VideoFlags};
 pub use duocast_transport::PAIRING_TTL;
 use duocast_transport::{
-    AgentConnectOptions, AgentSession, HostRoom, HostServer, JoinRoom, PairRequest,
+    AgentConnectOptions, AgentSession, HostRoom, HostServer, JoinRoom, MediaPacket, PairRequest,
     PairingApprover, TransportError,
 };
 use openh264::OpenH264API;
@@ -35,6 +37,7 @@ pub const TARGET_FPS: u32 = 15;
 pub const VIDEO_BITRATE_BPS: u32 = 4_000_000;
 pub const MIN_VIDEO_KBPS: u32 = 800;
 pub const MAX_VIDEO_KBPS: u32 = VIDEO_BITRATE_BPS / 1_000;
+const MAX_AUDIO_SAMPLES: usize = 48_000 * 2 * 2;
 
 /// Small RTT/fps-driven bitrate controller for the Agent preview. It is
 /// intentionally conservative: drop fast, recover slowly, and never below
@@ -238,6 +241,8 @@ pub struct HostLink {
     events: Receiver<HostEvent>,
     commands: Sender<HostCommand>,
     latest: Arc<Mutex<Option<RemoteFrame>>>,
+    audio_pcm: Arc<Mutex<VecDeque<f32>>>,
+    audio_level: Arc<Mutex<Levels>>,
     stop: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
     kick_peer: Arc<AtomicBool>,
@@ -264,6 +269,8 @@ impl HostLink {
         let (event_tx, event_rx) = mpsc::channel();
         let (command_tx, command_rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(None));
+        let audio_pcm = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_AUDIO_SAMPLES)));
+        let audio_level = Arc::new(Mutex::new(Levels::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let keyframe_request = Arc::new(AtomicBool::new(false));
         let kick_peer = Arc::new(AtomicBool::new(false));
@@ -275,6 +282,8 @@ impl HostLink {
         });
         let room_for_thread = room.clone();
         let latest_for_thread = Arc::clone(&latest);
+        let audio_for_thread = Arc::clone(&audio_pcm);
+        let audio_level_for_thread = Arc::clone(&audio_level);
         let stop_for_thread = Arc::clone(&stop);
         let keyframe_for_thread = Arc::clone(&keyframe_request);
         let kick_for_thread = Arc::clone(&kick_peer);
@@ -298,6 +307,8 @@ impl HostLink {
                     approver,
                     event_tx,
                     latest_for_thread,
+                    audio_for_thread,
+                    audio_level_for_thread,
                     stop_for_thread,
                     keyframe_for_thread,
                     kick_for_thread,
@@ -312,6 +323,8 @@ impl HostLink {
             events: event_rx,
             commands: command_tx,
             latest,
+            audio_pcm,
+            audio_level,
             stop,
             keyframe_request,
             kick_peer,
@@ -350,6 +363,25 @@ impl HostLink {
             .take()
     }
 
+    /// Latest remote audio peak/RMS.
+    pub fn audio_level(&self) -> Levels {
+        *self
+            .audio_level
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Drain decoded remote audio: interleaved stereo f32 at 48 kHz.
+    pub fn take_audio_pcm(&self) -> Vec<f32> {
+        let mut ring = self
+            .audio_pcm
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let samples: Vec<f32> = ring.iter().copied().collect();
+        ring.clear();
+        samples
+    }
+
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         let _ = self.commands.send(HostCommand::Stop);
@@ -372,6 +404,8 @@ async fn host_loop(
     approver: Arc<UiApprover>,
     events: Sender<HostEvent>,
     latest: Arc<Mutex<Option<RemoteFrame>>>,
+    audio_pcm: Arc<Mutex<VecDeque<f32>>>,
+    audio_level: Arc<Mutex<Levels>>,
     stop: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
     kick_peer: Arc<AtomicBool>,
@@ -572,6 +606,20 @@ async fn host_loop(
                 break;
             }
         };
+        let mut audio_decoder = match OpusCodec::new() {
+            Ok(codec) => Some(codec),
+            Err(error) => {
+                tracing::warn!(%error, "Opus decoder unavailable; remote audio disabled");
+                None
+            }
+        };
+        let mut audio_jitter = JitterBuffer::new(3);
+        if let Ok(mut ring) = audio_pcm.lock() {
+            ring.clear();
+        }
+        *audio_level
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Levels::default();
         loop {
             if stop.load(Ordering::Acquire) {
                 session.close();
@@ -581,12 +629,12 @@ async fn host_loop(
                 session.close();
                 break;
             }
-            let video = tokio::select! {
-                result = session.recv_video() => Some(result),
+            let media = tokio::select! {
+                result = session.recv_media() => Some(result),
                 _ = tokio::time::sleep(Duration::from_millis(500)) => None,
             };
-            match video {
-                Some(Ok((header, payload))) => match decoder.decode(&payload) {
+            match media {
+                Some(Ok(MediaPacket::Video(header, payload))) => match decoder.decode(&payload) {
                     Ok(Some(yuv)) => {
                         let (width, height) = yuv.dimensions();
                         let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height))
@@ -629,6 +677,34 @@ async fn host_loop(
                         keyframe_request.store(true, Ordering::Release);
                     }
                 },
+                Some(Ok(MediaPacket::Audio(header, payload))) => {
+                    audio_jitter.push(header.seq, payload);
+                    while let Some(packet) = audio_jitter.pop() {
+                        let Some(codec) = audio_decoder.as_mut() else {
+                            break;
+                        };
+                        match codec.decode(&packet) {
+                            Ok(pcm) => {
+                                let level = levels(pcm);
+                                *audio_level
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner()) = level;
+                                let mut ring = audio_pcm
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner());
+                                ring.extend(pcm.iter().copied());
+                                let excess = ring.len().saturating_sub(MAX_AUDIO_SAMPLES);
+                                if excess > 0 {
+                                    let _ = ring.drain(..excess);
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "Opus decode failed");
+                            }
+                        }
+                    }
+                    tracing::trace!(seq = header.seq, "remote audio packet");
+                }
                 Some(Err(error)) => {
                     let _ = events.send(HostEvent::Disconnected {
                         reason: error.to_string(),
@@ -657,6 +733,7 @@ struct InputFrame {
 pub struct AgentLink {
     events: Receiver<AgentEvent>,
     input: Arc<Mutex<Option<InputFrame>>>,
+    audio_input: Arc<Mutex<VecDeque<f32>>>,
     sas: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -683,9 +760,11 @@ impl AgentLink {
     ) -> Result<Self, SessionError> {
         let (event_tx, event_rx) = mpsc::channel();
         let input = Arc::new(Mutex::new(None));
+        let audio_input = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_AUDIO_SAMPLES)));
         let sas = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let input_for_thread = Arc::clone(&input);
+        let audio_for_thread = Arc::clone(&audio_input);
         let sas_for_thread = Arc::clone(&sas);
         let stop_for_thread = Arc::clone(&stop);
         let device_name = device_name.into();
@@ -710,6 +789,7 @@ impl AgentLink {
                     pinned_cert,
                     event_tx,
                     input_for_thread,
+                    audio_for_thread,
                     sas_for_thread,
                     stop_for_thread,
                 ));
@@ -719,6 +799,7 @@ impl AgentLink {
         Ok(Self {
             events: event_rx,
             input,
+            audio_input,
             sas,
             stop,
             thread: Some(thread),
@@ -749,6 +830,30 @@ impl AgentLink {
         });
     }
 
+    /// Queue interleaved stereo f32 at 48 kHz for the 20 ms Opus sender.
+    pub fn submit_audio(&self, samples: Vec<f32>) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut audio = self
+            .audio_input
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        audio.extend(samples);
+        let excess = audio.len().saturating_sub(MAX_AUDIO_SAMPLES);
+        if excess > 0 {
+            let _ = audio.drain(..excess);
+        }
+    }
+
+    /// Drop queued audio without sending it.
+    pub fn clear_audio(&self) {
+        self.audio_input
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+    }
+
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
     }
@@ -772,6 +877,7 @@ async fn agent_loop(
     mut pinned_cert: Option<String>,
     events: Sender<AgentEvent>,
     input: Arc<Mutex<Option<InputFrame>>>,
+    audio_input: Arc<Mutex<VecDeque<f32>>>,
     sas_slot: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
 ) {
@@ -858,6 +964,7 @@ async fn agent_loop(
                     &mut session,
                     &events,
                     &input,
+                    &audio_input,
                     &stop,
                     &keyframe,
                     &video_bitrate,
@@ -907,10 +1014,12 @@ async fn agent_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_agent_session(
     session: &mut AgentSession,
     events: &Sender<AgentEvent>,
     input: &Arc<Mutex<Option<InputFrame>>>,
+    audio_input: &Arc<Mutex<VecDeque<f32>>>,
     stop: &Arc<AtomicBool>,
     keyframe: &Arc<AtomicBool>,
     video_bitrate: &Arc<AtomicU32>,
@@ -919,6 +1028,8 @@ async fn run_agent_session(
     let started = Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_millis(1_000 / u64::from(TARGET_FPS)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut audio_ticker = tokio::time::interval(Duration::from_millis(20));
+    audio_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut encoder = match new_h264_encoder(MAX_VIDEO_KBPS * 1_000) {
         Ok(encoder) => encoder,
         Err(error) => {
@@ -926,6 +1037,14 @@ async fn run_agent_session(
             return Ok(());
         }
     };
+    let mut opus = match OpusCodec::new() {
+        Ok(codec) => Some(codec),
+        Err(error) => {
+            tracing::warn!(%error, "Opus encoder unavailable; audio disabled");
+            None
+        }
+    };
+    let mut audio_frames_sent: u64 = 0;
     let mut applied_bitrate_kbps = MAX_VIDEO_KBPS;
     let closed = session.closed();
     tokio::pin!(closed);
@@ -934,6 +1053,8 @@ async fn run_agent_session(
     let mut stats_bytes = 0u64;
     let mut control_open = true;
     loop {
+        let mut video_due = false;
+        let mut audio_due = false;
         tokio::select! {
             error = &mut closed => {
                 return Err(error);
@@ -951,10 +1072,39 @@ async fn run_agent_session(
                 }
                 continue;
             }
-            _ = ticker.tick() => {}
+            _ = ticker.tick() => {
+                video_due = true;
+            }
+            _ = audio_ticker.tick() => {
+                audio_due = true;
+            }
         }
         if stop.load(Ordering::Acquire) {
             return Ok(());
+        }
+        if audio_due && let Some(codec) = opus.as_mut() {
+            let mut pcm = vec![0.0f32; OPUS_FRAME_SAMPLES * 2];
+            let mut queue = audio_input
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let take = queue.len().min(pcm.len());
+            for (target, sample) in pcm.iter_mut().zip(queue.drain(..take)) {
+                *target = sample;
+            }
+            drop(queue);
+            match codec.encode(&pcm) {
+                Ok(packet) => {
+                    let timestamp_us = audio_frames_sent * 1_000_000 / 48_000;
+                    session.send_audio(AudioFlags::empty(), timestamp_us, packet)?;
+                    audio_frames_sent += OPUS_FRAME_SAMPLES as u64;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Opus encode failed");
+                }
+            }
+        }
+        if !video_due {
+            continue;
         }
         let target_kbps = video_bitrate
             .load(Ordering::Acquire)
@@ -1432,6 +1582,53 @@ mod tests {
         wait_host(&host, Duration::from_secs(3), |event| {
             matches!(event, HostEvent::Frame { .. })
         });
+    }
+
+    #[test]
+    fn agent_sends_opus_audio_to_host() {
+        use duocast_audio::{CHANNELS, SAMPLE_RATE, levels, tone_stereo};
+
+        let host = HostLink::start("127.0.0.1:0".parse().unwrap()).expect("host");
+        let listening = wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::Listening { .. })
+        });
+        let HostEvent::Listening { addr } = listening else {
+            unreachable!()
+        };
+        let agent = AgentLink::connect(
+            addr,
+            host.room_id.clone(),
+            host.pair_code.clone(),
+            "Laptop-Test",
+        )
+        .expect("agent");
+        let request = wait_host(&host, Duration::from_secs(3), |event| {
+            matches!(event, HostEvent::PairRequest { .. })
+        });
+        let HostEvent::PairRequest { id, .. } = request else {
+            unreachable!()
+        };
+        host.approve(id, true);
+        wait_agent(&agent, Duration::from_secs(3), |event| {
+            matches!(event, AgentEvent::Connected { .. })
+        });
+
+        let mut phase = 0.0;
+        let mut tone = Vec::new();
+        tone_stereo(440.0, 0.5, SAMPLE_RATE as usize, &mut tone, &mut phase);
+        assert_eq!(tone.len(), SAMPLE_RATE as usize * CHANNELS);
+        agent.submit_audio(tone);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pcm = Vec::new();
+        while pcm.len() < SAMPLE_RATE as usize * CHANNELS {
+            pcm.extend(host.take_audio_pcm());
+            assert!(Instant::now() < deadline, "remote audio timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let received = levels(&pcm);
+        assert!(received.rms > 0.2, "decoded RMS too low: {received:?}");
+        assert!(host.audio_level().rms > 0.1);
     }
 
     #[test]

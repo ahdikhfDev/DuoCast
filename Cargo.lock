@@ -1284,6 +1284,7 @@ dependencies = [
 name = "duocast-session"
 version = "0.1.0"
 dependencies = [
+ "duocast-audio",
  "duocast-core",
  "duocast-protocol",
  "duocast-transport",
@@ -1329,6 +1330,7 @@ dependencies = [
 name = "duocast-ui"
 version = "0.1.0"
 dependencies = [
+ "duocast-audio",
  "duocast-capture",
  "duocast-compositor",
  "duocast-core",

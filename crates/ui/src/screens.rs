@@ -4,6 +4,7 @@ use egui::{
     Align, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Stroke, StrokeKind, Vec2,
 };
 
+use duocast_audio::linear_to_db;
 use duocast_core::ids::format_pair_code;
 use duocast_core::layout::LayoutPreset;
 use duocast_core::redact::redact_url;
@@ -473,6 +474,18 @@ pub fn host_left(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                             if let Some(target) = app.host_target_kbps {
                                 parts.push(format!("target {:.1} Mbps", target as f32 / 1000.0));
                             }
+                            if app.mix_levels.rms > 0.000_01 {
+                                parts.push(format!(
+                                    "mix {:.0} dB",
+                                    linear_to_db(app.mix_levels.rms)
+                                ));
+                            }
+                            if app.remote_audio_levels.rms > 0.000_01 {
+                                parts.push(format!(
+                                    "laptop audio {:.0} dB",
+                                    linear_to_db(app.remote_audio_levels.rms)
+                                ));
+                            }
                             ui.label(theme::muted(parts.join(" · ")));
                         }
                         ui.add_space(6.0);
@@ -546,7 +559,11 @@ pub fn host_right(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let mic_level = if live { levels.mic } else { level(time, 0.0, 0.7) };
                 let pc_level = if live { levels.system } else { level(time, 1.7, 0.55) };
-                let laptop_level = if live { 0.0 } else { level(time, 3.1, 0.0) };
+                let laptop_level = if live {
+                    app.remote_audio_levels.peak
+                } else {
+                    level(time, 3.1, 0.0)
+                };
                 changed |= widgets::mixer_channel(
                     ui,
                     "Mic",
@@ -576,7 +593,16 @@ pub fn host_right(app: &mut DuoCastApp, ui: &mut egui::Ui) {
                 app.mark_config_dirty();
             }
             if live {
-                ui.label(theme::muted("Meter live WASAPI · laptop menunggu Agent."));
+                let remote = if app.remote_audio_levels.rms > 0.000_01 {
+                    format!(
+                        "Meter live WASAPI + audio laptop {:.0} dB · mix {:.0} dB.",
+                        linear_to_db(app.remote_audio_levels.rms),
+                        linear_to_db(app.mix_levels.rms.max(1e-6))
+                    )
+                } else {
+                    "Meter live WASAPI · laptop menunggu Agent.".to_owned()
+                };
+                ui.label(theme::muted(remote));
                 if !app.audio_levels.mic_active {
                     ui.label(
                         egui::RichText::new("Mikrofon belum aktif; izin atau perangkat mic tidak tersedia.")

@@ -55,6 +55,7 @@ pub use crypto::{
     CipherState, Direction, KeyPair, SessionCipher, SessionKeys, derive_session_keys,
 };
 pub use media::{
-    AUDIO_MAGIC, AudioHeader, AudioPacket, VIDEO_MAGIC, VideoFlags, VideoFrame, VideoHeader,
+    AUDIO_MAGIC, AudioFlags, AudioHeader, AudioPacket, VIDEO_MAGIC, VideoFlags, VideoFrame,
+    VideoHeader,
 };
 pub use replay::ReplayWindow;

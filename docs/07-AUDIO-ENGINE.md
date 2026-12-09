@@ -1,6 +1,6 @@
 # 07 — Audio Engine
 
-> Status (2026-12-09): the mixer core exists in `crates/audio` (3-channel 48 kHz stereo f32, dB gain, 20 ms fades, −1 dBFS ceiling, peak/RMS, PCM16 WAV evidence). WASAPI now delivers f32 stereo 48 kHz PCM through `AUTOCONVERTPCM` into 2-second rings; `--audio-capture-test` captured and mixed system + mic frames. The Opus codec wrapper (pure-Rust `opus-pure`, 20 ms stereo, 128 kbps) round-trips a tone, encrypted packets travel over QUIC datagrams, and a sequence-ordered jitter buffer handles late/duplicate/lost packets (`--audio-link-test`: 50/50, 0 gaps, RMS 0.352). The limiter is a hard clamp until the 5 ms lookahead lands; non-convertible devices fall back to meters, and clock-paced playback, PLC and sync are next.
+> Status (2026-12-09): the mixer core exists in `crates/audio` (3-channel 48 kHz stereo f32, dB gain, 20 ms fades, −1 dBFS ceiling, peak/RMS, PCM16 WAV evidence). WASAPI now delivers f32 stereo 48 kHz PCM through `AUTOCONVERTPCM` into 2-second rings; `--audio-capture-test` captured and mixed system + mic frames. The Opus codec wrapper (pure-Rust `opus-pure`, 20 ms stereo, 128 kbps) round-trips a tone, encrypted packets travel over QUIC datagrams, and a sequence-ordered jitter buffer handles late/duplicate/lost packets. The Agent UI now sends live system audio and the Host mixer includes it (`laptop audio -18 dB · mix -19 dB`). The limiter is a hard clamp; playback is per UI frame, not clock-paced, and PLC/sync are next.
 
 ## Channels
 

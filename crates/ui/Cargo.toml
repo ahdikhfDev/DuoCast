@@ -8,6 +8,7 @@ description = "egui desktop shell, theme and studio screens for DuoCast."
 
 [dependencies]
 duocast-capture.workspace = true
+duocast-audio.workspace = true
 duocast-compositor.workspace = true
 duocast-core.workspace = true
 duocast-protocol.workspace = true
